@@ -9,3 +9,6 @@ ProGenFixer
 backfill_analysis_report.md
 .local_data/
 .DS_Store
+examples/minimal/output/
+examples/minimal/container_output/
+*.sif
