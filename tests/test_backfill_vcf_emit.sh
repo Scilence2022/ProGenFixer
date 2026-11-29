@@ -130,10 +130,7 @@ cat >"$tmpdir/ref_cli.fa" <<'EOF'
 AAACCCGTA
 EOF
 
-{
-    for i in 1 2 3 4 5; do printf ">ref_%s\nAAACCCGTA\n" "$i"; done
-    for i in 1 2 3 4 5; do printf ">alt_%s\nAAAGGCCCGTA\n" "$i"; done
-} >"$tmpdir/reads_cli.fa"
+for i in 1 2 3 4 5; do printf ">alt_%s\nAAAGGCCCGTA\n" "$i"; done >"$tmpdir/reads_cli.fa"
 
 make -C "$repo_root" >/dev/null
 
@@ -157,6 +154,31 @@ fi
 expected_cli=$'ref\t3\t.\tA\tAGG\t.\tPASS\tKMER_COV=5;VARTYPE=INS;SOURCE=BACKFILL'
 if ! grep -Fxq "$expected_cli" "$tmpdir/out_cli.iter1.vcf"; then
     cat "$tmpdir/out_cli.iter1.vcf" >&2
+    exit 1
+fi
+
+# Mixed sample: half of the reads still carry the reference allele at this
+# single-copy locus. The insertion must be reported but not applied, because
+# applying it would only swap one allele present in the reads for the other.
+{
+    for i in 1 2 3 4 5; do printf ">ref_%s\nAAACCCGTA\n" "$i"; done
+    for i in 1 2 3 4 5; do printf ">alt_%s\nAAAGGCCCGTA\n" "$i"; done
+} >"$tmpdir/reads_mixed.fa"
+
+"$repo_root/ProGenFixer" \
+    -k 3 -c 3 -a 5 -n 1 --fix \
+    -o "$tmpdir/out_mixed" \
+    "$tmpdir/ref_cli.fa" "$tmpdir/reads_mixed.fa" \
+    >"$tmpdir/mixed.stdout" \
+    2>"$tmpdir/mixed.stderr"
+
+expected_mixed=$'ref\t3\t.\tA\tAGG\t.\tRefSupported\tKMER_COV=5;VARTYPE=INS;SOURCE=BACKFILL;REF_COV=5'
+if ! grep -Fxq "$expected_mixed" "$tmpdir/out_mixed.iter1.vcf"; then
+    cat "$tmpdir/out_mixed.iter1.vcf" >&2
+    exit 1
+fi
+if [ -e "$tmpdir/out_mixed.iter1.fasta" ]; then
+    echo "RefSupported record was applied by --fix" >&2
     exit 1
 fi
 

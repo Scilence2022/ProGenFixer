@@ -30,7 +30,8 @@ For an output prefix such as `results/progenfixer`, ProGenFixer writes:
 | `progenfixer.iterN.fasta` | Corrected reference after iteration `N`, written only when `--fix` is used and variants are found. | The final iteration FASTA is the corrected genome for downstream use. |
 | `progenfixer.low_quality_zones` | Reference regions where k-mer support is low. | Long or numerous intervals can indicate low coverage, repeats, contamination, or parameter mismatch. |
 | `progenfixer.iterN.novel.tsv` | Back-fill paths assembled from NGS-unique k-mers and anchored on both sides. | Accepted paths should have plausible anchors and coverage. These may also appear in VCF with `SOURCE=BACKFILL`. |
-| `progenfixer.iterN.contamination.tsv` | NGS-unique k-mers that could not be anchored back to the reference. | Many entries can indicate contamination, mixed samples, or reads from sequences absent from the reference. |
+| `progenfixer.iterN.contamination.tsv` | NGS-unique k-mers that could not be anchored back to the reference. `REASON` is `RIGHT_FAIL` / `LEFT_FAIL` for k-mers whose own walk failed, `SHARED_FAIL` for k-mers on an earlier failed walk. | Many entries can indicate contamination, mixed samples, or reads from sequences absent from the reference. |
+| `progenfixer.iterN.repeats.tsv` | One row per candidate repeat copy of a multi-copy allele (`REPEAT`) and per called tandem array (`TANDEM`), with the linkage or spanning-read evidence and the decision. | `LINKED` copies should show clearly more `link_alt` than `link_ref`; `AMBIGUOUS` copies had no copy-specific reads and are not applied by `--fix`. |
 
 ## VCF Interpretation
 
@@ -42,6 +43,17 @@ The VCF `INFO` column contains:
 | `VARTYPE` | Variant class: `SUB`, `INS`, or `DEL`. |
 | `SOURCE=VARCALL` | Reference-anchored variant calling by local path assembly. |
 | `SOURCE=BACKFILL` | Recovery from NGS-unique k-mers with two-sided reference anchoring. |
+| `SOURCE=REPEAT` | Back-fill allele with several candidate repeat copies, placed by reads linking it to copy-specific k-mers. See `REP_COPIES`, `ALT_COPIES`, `LINK_ALT`, `LINK_REF`, `RESOLVE`. |
+| `SOURCE=TANDEM` | Tandem-array length change genotyped from reads spanning the array. See `PERIOD`, `SPAN_READS`, `SPAN_SUPPORT`. |
+
+Records with a FILTER other than `PASS` are never applied by `--fix`:
+
+- `FILTER=RepeatAmbiguous` marks an allele that is present in the reads but
+  whose repeat copy could not be determined; one record is written per
+  candidate copy.
+- `FILTER=RefSupported` marks a back-fill allele at a single-copy locus whose
+  reference allele is also carried by the reads (`REF_COV`): a sequence
+  duplicated in the sample but not in the reference, or a mixed sample.
 
 For the bundled example, the expected variant is:
 

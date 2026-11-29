@@ -7,12 +7,18 @@ building ProGenFixer. The reference has one sequence:
 AAACCCGTA
 ```
 
-Half of the synthetic reads match the reference and half contain a known
-insertion:
+All synthetic reads contain a known insertion relative to the reference:
 
 ```text
 AAAGGCCCGTA
 ```
+
+The genome is too short for the coverage-drop detector to open a region, so
+the insertion is recovered by back-fill. (If half of the reads still matched
+the reference, the insertion would be reported with `FILTER=RefSupported` and
+not applied: in a haploid genome, reads supporting both alleles at a
+single-copy locus point to a sequence duplicated in the sample, or to a mixed
+sample.)
 
 The example intentionally uses `-k 3` because the input is only 9-11 bp long.
 For real prokaryotic genomes, start with the default `-k 31` and adjust
