@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.2.1 - 2026-11-29
+
+- Back-fill sibling anchors: a placement through a sibling anchor is now
+  kept when it describes the same allele on either strand. Previously an
+  allele found on a forward-strand repeat copy was compared with its
+  placement on a reverse-strand copy by plain string equality, so the
+  correct copy could be dropped and the allele emitted at the wrong copy
+  (found in the simulated repeat benchmark; 1 of 21 datasets).
+
 ## v1.2.0 - 2026-11-29
 
 - `-a` is now chosen from the k-mer histogram when not given: 35% of the
