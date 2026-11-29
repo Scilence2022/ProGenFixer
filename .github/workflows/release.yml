@@ -47,7 +47,8 @@ jobs:
           cp -R docs examples containers "package/${archive_dir}/"
 
           tar -czf "dist/${archive_dir}.tar.gz" -C package "${archive_dir}"
-          shasum -a 256 "dist/${archive_dir}.tar.gz" > "dist/${archive_dir}.tar.gz.sha256"
+          # Record the bare file name so `shasum -a 256 -c` works next to the download.
+          (cd dist && shasum -a 256 "${archive_dir}.tar.gz" > "${archive_dir}.tar.gz.sha256")
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -72,6 +73,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # This job has no checkout, so name the repository explicitly.
           gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
             --title "ProGenFixer $GITHUB_REF_NAME" \
             --generate-notes
