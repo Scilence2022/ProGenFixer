@@ -1,5 +1,49 @@
 # Changelog
 
+## Unreleased
+
+- Fixed `hash64i()`, which did not invert `hash64()` for k >= 15. Back-fill
+  reconstructs NGS k-mers from their hashes, so with the default k=31 it
+  reconstructed invalid k-mers, flagged every NGS-unique k-mer as
+  contamination and never recovered a variant. Only very small k (as in the
+  bundled example) worked.
+- Added repeat resolution (on by default; `--no-repeat-resolve` disables it):
+  - back-fill alleles whose anchors occur in several repeat copies are placed
+    by read-level linkage to copy-specific k-mers, using read pairs when two
+    files with matching read names are given (`SOURCE=REPEAT`);
+  - copies that cannot be determined are reported with
+    `FILTER=RepeatAmbiguous` and are not applied by `--fix`;
+  - tandem arrays longer than k are genotyped from reads spanning them
+    (`SOURCE=TANDEM`);
+  - new per-iteration report `<prefix>.iterN.repeats.tsv` and option
+    `--repeat-window`.
+- Back-fill now treats sibling anchors (repeat copies that diverge exactly at
+  the anchor's outer base) as alternative placements instead of picking one
+  arbitrarily.
+- Local path assembly prefers paths with new k-mers over paths borrowed from
+  another repeat copy, and rejects a borrowed path when the reference allele
+  it replaces is still present in the reads. For paralog pairs whose coverage
+  matches one copy instead of two, the call is held back and dropped if
+  back-fill places a competing allele within k bp. This removes false calls in
+  diverged paralogs.
+- Back-fill no longer applies an allele at a single-copy locus when the reads
+  also carry the reference allele; such records get `FILTER=RefSupported`.
+  Now that back-fill runs, this prevents `--fix` from swapping such alleles
+  back and forth between iterations (seen on real E. coli reads). The bundled
+  example now uses reads that all carry the insertion; a 50/50 mixture of the
+  old example is covered by `tests/test_backfill_vcf_emit.sh` and yields
+  `RefSupported`.
+- Back-fill walks are much faster: O(1) visited-set, one orientation per
+  start k-mer (the reverse one mirrored the same search), the left walk is
+  skipped once the right walk has failed, and k-mers proven unanchorable by a
+  failed walk are not walked again (`SHARED_FAIL` in contamination.tsv).
+  Back-fill deletions are limited to `--backfill-len` + k bases.
+- Added a simulated repeat-region benchmark (`tests/repeat_benchmark`) and
+  `tests/test_repeat_resolution.sh`.
+- On the E. coli MG1655 real-read spike-in benchmark (300 substitutions) the
+  results are unchanged versus v1.1.0 (298/300 restored, same number of other
+  differences) and the run is ~15% faster.
+
 ## v1.1.0 - 2026-07-08
 
 - Added a runnable minimal example dataset with expected VCF, corrected FASTA,

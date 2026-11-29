@@ -14,6 +14,11 @@ reference FASTA files.
 - Multi-threaded k-mer counting.
 - Back-fill recovery of NGS-unique k-mers with VCF records tagged
   `SOURCE=BACKFILL`.
+- Repeat-aware calling: variants carried by only some copies of a multi-copy
+  repeat are placed on the right copy by read-level linkage (`SOURCE=REPEAT`),
+  tandem-array expansions and contractions are genotyped from spanning reads
+  (`SOURCE=TANDEM`), and copies that cannot be told apart are flagged
+  `RepeatAmbiguous` instead of being dropped or guessed.
 - Runnable example dataset with expected results.
 - Apptainer definition and tag-triggered release workflow for binary archives.
 
@@ -122,6 +127,8 @@ Options:
 | `--no-backfill` | Disable back-fill of NGS-unique k-mers. | off |
 | `--backfill-len INT` | Maximum extension length per side for back-fill. | uses `-l` |
 | `--backfill-min-cov INT` | Minimum NGS k-mer coverage for back-fill. | uses `-a` |
+| `--no-repeat-resolve` | Do not place variants in multi-copy repeats or genotype tandem arrays (skips the extra pass over the reads). | off |
+| `--repeat-window INT` | Distance (bp) around a candidate repeat copy searched for copy-specific k-mers. | uses `-l` |
 | `-h`, `--help` | Show help. | |
 
 ## Run Examples
@@ -166,6 +173,7 @@ For `-o results/progenfixer`, the main outputs are:
 | `results/progenfixer.low_quality_zones` | Regions with low reference k-mer support. |
 | `results/progenfixer.iterN.novel.tsv` | Back-fill paths anchored to the reference. |
 | `results/progenfixer.iterN.contamination.tsv` | NGS-unique k-mers that could not be anchored. |
+| `results/progenfixer.iterN.repeats.tsv` | Evidence and decision for every candidate repeat copy and every called tandem array (see [Repeat Regions](#repeat-regions)). |
 
 The final corrected genome is the last generated `*.iterN.fasta`. If no
 variants are found with `--fix`, the original reference remains unchanged.
@@ -179,15 +187,79 @@ ProGenFixer writes VCFv4.5-compatible files with these metadata fields:
 ##ProGenFixerVersion=v1.1.0
 ##INFO=<ID=KMER_COV,Number=1,Type=Integer,Description="K-mer coverage of the variant path">
 ##INFO=<ID=VARTYPE,Number=1,Type=String,Description="Variant type (INS, DEL, SUB)">
-##INFO=<ID=SOURCE,Number=1,Type=String,Description="Origin of the variant call: VARCALL or BACKFILL">
+##INFO=<ID=SOURCE,Number=1,Type=String,Description="Origin of the variant call: VARCALL, BACKFILL, REPEAT or TANDEM">
+##FILTER=<ID=RefSupported,Description="Alternative allele at a single-copy locus whose reference allele is also supported by the reads; not applied by --fix">
+##FILTER=<ID=RepeatAmbiguous,Description="Allele present in the reads but its repeat copy could not be determined; not applied by --fix">
 ```
 
 The `INFO` column includes:
 
 - `KMER_COV`: k-mer coverage supporting the variant path.
 - `VARTYPE`: `SUB`, `INS`, or `DEL`.
-- `SOURCE`: `VARCALL` for reference-anchored assembly calls or `BACKFILL` for
-  NGS-unique k-mer recovery.
+- `SOURCE`: `VARCALL` for reference-anchored assembly calls, `BACKFILL` for
+  NGS-unique k-mer recovery, `REPEAT` for a back-fill allele placed on one of
+  several repeat copies, or `TANDEM` for a tandem-array length change.
+- For `SOURCE=REPEAT`: `REP_COPIES` (candidate copies), `ALT_COPIES`
+  (copies estimated to carry the allele from the alt/ref k-mer coverage ratio),
+  `LINK_ALT` / `LINK_REF` (reads or read pairs linking each allele to k-mers
+  unique to this copy) and `RESOLVE` (`LINKED`, `ELIMINATION`, `ALL_COPIES`,
+  or, for unapplied records, `AMBIGUOUS` / `MIXED`).
+- For `SOURCE=TANDEM`: `PERIOD`, `SPAN_READS` and `SPAN_SUPPORT`.
+
+Records with a FILTER other than `PASS` are reported but never applied by
+`--fix`:
+
+- `RepeatAmbiguous`: written for every candidate copy of an allele whose copy
+  could not be determined.
+- `RefSupported`: a back-fill allele at a single-copy locus where the reads
+  also carry the reference allele (`REF_COV`). In a haploid genome this points
+  to a sequence that is duplicated in the sample but not in the reference, or
+  to a mixed sample. Applying such an allele would only swap one allele for the
+  other, and the next iteration would swap it back.
+
+## Repeat Regions
+
+Two kinds of variation are invisible to reference-coverage detection:
+
+- **A variant in only some copies of a multi-copy repeat** (rRNA operons, IS
+  elements, paralogs). The reference k-mers keep the coverage contributed by
+  the unchanged copies, so no low-coverage region opens. Back-fill assembles
+  the alternative allele, but its anchor k-mers occur in every copy.
+- **A tandem-array expansion or contraction** when the array is at least one
+  unit longer than `k`. Adding or removing a unit creates no new k-mer.
+
+ProGenFixer resolves both from one additional pass over the reads:
+
+1. Every placement of a multi-copy back-fill allele becomes a candidate copy.
+   Reference k-mers within `--repeat-window` bp that are unique to that copy
+   act as markers. A read, or a read pair when two files with matching read
+   names are given, that contains an alt-allele k-mer and a marker links the
+   allele to that copy; reads with the reference allele and a marker link the
+   reference allele to it.
+2. Copies with consistent links (at least 2, 80% agreement) are decided
+   directly. If the remaining copies are all linked to the reference allele
+   and the coverage ratio says exactly that many copies carry the allele, the
+   unlinked copies are inferred by elimination. A copy linked to both alleles
+   (`MIXED`, usually an extra copy in the sample) is never inferred. Everything
+   else is written as `RepeatAmbiguous`.
+3. Each tandem array is bracketed by the nearest reference-unique k-mers.
+   Reads containing one flank k-mer and at least 12 bases of the other flank
+   report the sample's array; the most common length and its per-base
+   consensus are compared with the reference.
+
+The local path assembler is also repeat-aware: when several paths join a
+region's anchors it prefers paths whose differing k-mers are new rather than
+borrowed from another copy of the genome. A path that only reproduces another
+copy's sequence is rejected when the reference allele it replaces is still in
+the reads. For paralog pairs whose coverage matches one copy instead of two, the
+call is held back until back-fill has run and is dropped if back-fill places a
+competing allele within k bp (the path was a detour through the paralog).
+
+Short reads cannot place a variant that lies farther from every copy-specific
+base than the read (or fragment) length. Such variants are reported as
+`RepeatAmbiguous` at each candidate copy, with the evidence in
+`*.repeats.tsv`. Paired-end input increases the reach from the read length
+to the fragment length.
 
 ## Testing
 
@@ -198,7 +270,9 @@ make test
 ```
 
 The test suite covers variation application, back-fill VCF emission, low
-coverage region detection, and the bundled example dataset.
+coverage region detection, the bundled example dataset, and repeat-region
+recovery on a simulated genome (see
+[tests/repeat_benchmark](tests/repeat_benchmark)).
 
 ## How It Works
 
@@ -206,7 +280,9 @@ coverage region detection, and the bundled example dataset.
 2. Counts reference k-mers and identifies low-support candidate regions.
 3. Assembles local variant paths and writes VCF records.
 4. Optionally back-fills NGS-unique k-mers that can be anchored on both sides.
-5. Optionally applies variants to produce corrected FASTA files for iterative
+5. Places back-fill alleles that fall in multi-copy repeats and genotypes
+   tandem arrays from a read-level pass (see [Repeat Regions](#repeat-regions)).
+6. Optionally applies variants to produce corrected FASTA files for iterative
    refinement.
 
 This approach is designed for haploid prokaryotic genomes with relatively
@@ -216,6 +292,9 @@ simple variation patterns.
 
 - Designed primarily for haploid prokaryotic genomes.
 - Complex structural variants may require additional validation.
+- A variant deep inside a long identical repeat (farther from any
+  copy-specific base than the fragment length) cannot be assigned to a copy
+  with short reads; it is reported as `RepeatAmbiguous`.
 - Parameter choices should be guided by read depth and the `*.histo` file.
 - High contamination or mixed samples can increase unanchored entries in
   `*.contamination.tsv`.

@@ -30,6 +30,7 @@ test: $(PROG)
 	bash tests/test_backfill_vcf_emit.sh
 	bash tests/test_min_cov_region_detection.sh
 	bash tests/test_example_dataset.sh
+	bash tests/test_repeat_resolution.sh
 
 clean:
 	rm -fr *.dSYM $(PROG)

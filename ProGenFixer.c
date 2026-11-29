@@ -76,7 +76,9 @@ static inline void u64set_add(u64set_t *s, uint64_t key) {
 // Packed value layout for a reference-kmer position (64 bits):
 //   bit 63       : ambiguity flag. Set when the same canonical k-mer was
 //                  inserted more than once during indexing (repeat / palindrome).
-//                  Consumers must treat such entries as unresolved.
+//                  After indexing, the remaining bits of such an entry hold
+//                  the index of its first occurrence in ref_pos_ctx_t.occ_*;
+//                  use refpos_occurrences() to read them.
 //   bits 62..33  : contig index (30-bit unsigned).
 //   bit 32       : strand flag of the *first* insertion: 0 = forward k-mer
 //                  at that position equals the canonical form;
@@ -118,18 +120,6 @@ static inline void u64map_refpos_upsert(u64map_t *m, uint64_t can, uint64_t pack
     } else {
         kh_val(m, it) = kh_val(m, it) | REFPOS_AMBIG_BIT;
     }
-}
-
-// Returns: 1 if unique (outputs populated), 0 if not present, -1 if ambiguous.
-static inline int u64map_refpos_lookup(u64map_t *m, uint64_t can,
-                                       int *contig_idx, uint32_t *pos, int *strand) {
-    if (m == NULL) return 0;
-    khint_t it = u64map_get(m, can);
-    if (it == kh_end(m)) return 0;
-    uint64_t v = kh_val(m, it);
-    if (v & REFPOS_AMBIG_BIT) return -1;
-    refpos_decode(v, contig_idx, pos, strand);
-    return 1;
 }
 
 #define CALLOC(ptr, len) do { \
@@ -184,8 +174,10 @@ static inline uint64_t __attribute__((unused)) hash64i(uint64_t key, uint64_t ma
     uint64_t tmp;
     // Invert key = key + (key << 31)
     tmp = (key - (key << 31)); 	key = (key - (tmp << 31)) & mask;
-    // Invert key = key ^ (key >> 28)
-    tmp = key ^ key >> 28; 	key = key ^ tmp >> 28; 	tmp = key ^ tmp >> 28; 	key = key ^ tmp >> 28;
+    // Invert key = key ^ (key >> 28). For keys of at most 64 bits two terms
+    // suffice: x = y ^ (y >> 28) ^ (y >> 56). (An earlier version applied two
+    // extra steps, which broke the inversion for every k >= 15.)
+    tmp = key ^ key >> 28; 	key = key ^ tmp >> 28;
     // Invert key *= 21
     key = (key * 14933078535860113213ull) & mask;
     // Invert key = key ^ (key >> 14)
@@ -564,6 +556,34 @@ typedef struct { // data structure for file evaluation
     int n_backfill_contam;   // stats: contamination k-mers this iteration
     int n_backfill_unique;   // stats: total NGS-unique k-mers considered
     int n_backfill_vcf;      // stats: novel paths successfully emitted as VCF records
+    int backfill_enabled;    // run the NGS-unique k-mer walk (--no-backfill clears it)
+    int n_backfill_refsupported; // stats: single-copy alleles not applied because
+                                 // the reference allele is also in the reads
+    int contig_depth;        // median NGS coverage of single-copy k-mers of the
+                             // contig being analysed (fallback for local depth)
+
+    // Repeat resolution: placement of variants inside multi-copy repeats and
+    // genotyping of tandem arrays from a read-level pass over the NGS files.
+    int repeat_resolve;      // enabled unless --no-repeat-resolve
+    int repeat_window;       // bp searched on each side of a candidate locus
+                             // for copy-specific (unique) reference k-mers
+    char **ngs_files;        // NGS input files, in command-line order
+    int n_ngs_files;
+    int n_rep_events;        // stats: alt paths with >1 candidate repeat copy
+    int n_rep_pass;          // stats: repeat-copy records emitted as PASS
+    int n_rep_flagged;       // stats: repeat-copy records flagged RepeatAmbiguous
+    int n_tr_loci;           // stats: tandem arrays examined
+    int n_tr_calls;          // stats: tandem-array length changes emitted
+
+    // VARCALL records held back until back-fill has run (borrowed paths whose
+    // coverage fits one copy; see borrowed_path_acceptable).
+    variation_t *deferred;
+    int *deferred_cov;
+    int n_deferred, cap_deferred;
+    // Records written but not applied (RepeatAmbiguous / RefSupported); a
+    // deferred call near one of them is superseded as well.
+    variation_t *noapply;
+    int n_noapply, cap_noapply;
 } evaluation_t;
 
 static char *pgf_strndup(const char *src, size_t len)
@@ -646,9 +666,50 @@ static int varcall_vcf_pos(const var_location *ref_var, int k, const char *var_t
     return ref_var->pos_s + k + 1;
 }
 
+static void variation_list_push(variation_t **list, int *n, int *cap, const char *chrom, int pos,
+                                const char *ref, size_t ref_len, const char *alt, size_t alt_len,
+                                const char *type)
+{
+    if (*n == *cap) {
+        *cap = *cap ? *cap * 2 : 16;
+        REALLOC(*list, *cap);
+    }
+    variation_t *v = &(*list)[(*n)++];
+    memset(v, 0, sizeof(*v));
+    v->chrom = pgf_strndup(chrom, strlen(chrom));
+    v->pos = pos;
+    v->ref = pgf_strndup(ref, ref_len);
+    v->alt = pgf_strndup(alt, alt_len);
+    strncpy(v->type, type, sizeof(v->type) - 1);
+}
+
+static void variation_list_free(variation_t **list, int *n, int *cap)
+{
+    for (int i = 0; i < *n; i++) {
+        free((*list)[i].chrom);
+        free((*list)[i].ref);
+        free((*list)[i].alt);
+    }
+    free(*list);
+    *list = NULL;
+    *n = *cap = 0;
+}
+
+static void defer_varcall(evaluation_t *eva, const char *chrom, int pos, const char *ref,
+                          const char *alt, const char *type, int cov)
+{
+    int cap = eva->cap_deferred;
+    variation_list_push(&eva->deferred, &eva->n_deferred, &eva->cap_deferred, chrom, pos,
+                        ref, strlen(ref), alt, strlen(alt), type);
+    if (eva->cap_deferred != cap) REALLOC(eva->deferred_cov, eva->cap_deferred);
+    eva->deferred_cov[eva->n_deferred - 1] = cov;
+}
+
 // Forward declarations to avoid implicit declaration warnings for functions used before definition
 int extent_var_loc(evaluation_t *eva, uint64_t *kms, var_location *var_loc, int assem_min_cov, int dis);
-int best_term_node(evaluation_t *eva, int ref_node_num, int good_term_node_num);
+int best_term_node(evaluation_t *eva, int pos_s, int pos_t, int good_term_node_num,
+                   int anchor_min_cov, int *suspect_out);
+static int median_int(int *v, int n);
 
 // Back-fill: analyze NGS-unique k-mers that variant calling did not consume.
 static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path);
@@ -908,7 +969,10 @@ int slim_path(evaluation_t *eva, var_location *a_var, var_location *new_var, uin
 
 
 // 
-int output_path(evaluation_t *eva, int var_loc_p, int path_index){ 
+// With defer != 0 the call is held back (see borrowed_path_acceptable) and
+// its k-mers are not marked as used, so back-fill can still assemble a
+// competing allele from the same reads.
+int output_path(evaluation_t *eva, int var_loc_p, int path_index, int defer){ 
     // fprintf(stdout, "\n\n\n##### output_path() \n");
     int k = eva->k;
     //Sliming path
@@ -928,7 +992,7 @@ int output_path(evaluation_t *eva, int var_loc_p, int path_index){
 
     // Record every canonical k-mer along the chosen variant path as "used"
     // so the back-fill phase will not re-analyze them.
-    if (eva->used_kmers != NULL) {
+    if (eva->used_kmers != NULL && !defer) {
         for (int pi = 0; pi < path_nodes_num; pi++) {
             u64set_add(eva->used_kmers, min_hash_key(path_kms[pi], k));
         }
@@ -961,6 +1025,14 @@ int output_path(evaluation_t *eva, int var_loc_p, int path_index){
         strcpy(var_type, "DEL");
     }
     int vcf_pos = varcall_vcf_pos(&ref_var, k, var_type);
+    if (defer) {
+        defer_varcall(eva, eva->var_locs[var_loc_p].name, vcf_pos,
+                      (const char *)ref_seq, (const char *)path_seq, var_type, path_cov);
+        free(path_kms);
+        free(ref_seq);
+        free(path_seq);
+        return 0;
+    }
     int is_new_variant = record_variation(eva, eva->var_locs[var_loc_p].name, vcf_pos,
                                           (const char *)ref_seq, strlen((const char *)ref_seq),
                                           (const char *)path_seq, strlen((const char *)path_seq),
@@ -1102,6 +1174,33 @@ done:
     return good_term_node_num; 
 }
 
+// Median NGS coverage of single-copy reference k-mers (reference count 1)
+// within LOCAL_DEPTH_WINDOW k-mers of the region [pos_s, pos_t]. Falls back to
+// the contig-wide value when fewer than LOCAL_DEPTH_MIN such k-mers are found
+// (e.g. deep inside a long repeat).
+#define LOCAL_DEPTH_WINDOW 1000
+#define LOCAL_DEPTH_MIN 50
+static int local_single_copy_depth(evaluation_t *eva, int pos_s, int pos_t)
+{
+    int k = eva->k;
+    uint64_t mask = (1ULL << (k * 2)) - 1;
+    int lo = pos_s - LOCAL_DEPTH_WINDOW, hi = pos_t + LOCAL_DEPTH_WINDOW;
+    if (lo < 0) lo = 0;
+    if (hi > eva->kms_count - 1) hi = eva->kms_count - 1;
+    int *covs = NULL, n = 0;
+    MALLOC(covs, hi - lo + 1 > 0 ? hi - lo + 1 : 1);
+    for (int i = lo; i <= hi; i++) {
+        if (i >= pos_s && i <= pos_t) continue;
+        uint64_t can = min_hash_key(eva->kms[i], k);
+        if (kmer_cov(can, mask, eva->hr) != 1) continue;
+        int c = kmer_cov(can, mask, eva->h);
+        if (c > 0) covs[n++] = c;
+    }
+    int d = n >= LOCAL_DEPTH_MIN ? median_int(covs, n) : eva->contig_depth;
+    free(covs);
+    return d;
+}
+
 // Assembly-based variation analysis of sepecific location. The greedy path searching is performed by var_path_search_ref() function.
 int var_analysis_ref(evaluation_t *eva, int var_loc_p, int max_path_len, int min_cov, int assem_min_cov){ 
     debug_print("##### var_analysis_ref() \n");
@@ -1170,17 +1269,21 @@ int var_analysis_ref(evaluation_t *eva, int var_loc_p, int max_path_len, int min
             return 0;
         }
         
-        int best_termnode_index = best_term_node(eva, eva->var_locs[var_loc_p].pos_t - eva->var_locs[var_loc_p].pos_s, good_term_node_num);
-        
-        // Validate best_termnode_index
-        if (best_termnode_index < 0 || best_termnode_index >= good_term_node_num) {
-            fprintf(stderr, "Error: Invalid best_termnode_index: %d (max: %d)\n", 
-                    best_termnode_index, good_term_node_num-1);
-            return 0;
+        int suspect = 0;
+        int best_termnode_index = best_term_node(eva, eva->var_locs[var_loc_p].pos_s,
+                                                 eva->var_locs[var_loc_p].pos_t,
+                                                 good_term_node_num,
+                                                 assem_min_cov > 0 ? assem_min_cov : min_cov,
+                                                 &suspect);
+        if (best_termnode_index < 0) {
+            // Every path reproduces another repeat copy while the reads still
+            // carry the reference allele; leave the region to back-fill.
+            good_term_node_num = 0;
+        } else {
+            output_path(eva, var_loc_p, best_termnode_index, suspect);
         }
-        
-        output_path(eva, var_loc_p, best_termnode_index);
-    }else{
+    }
+    if (good_term_node_num <= 0) {
         // Output the location failed assembly to low quality file
         // (low_quality_fp is now in eva struct for proper lifecycle management)
         
@@ -1217,22 +1320,138 @@ int var_analysis_ref(evaluation_t *eva, int var_loc_p, int max_path_len, int min
     return good_term_node_num;
 }
 
-int best_term_node(evaluation_t *eva, int ref_node_num, int good_term_node_num){
-    debug_print("\n ###best_term_node() \n");
-    int i = 0, best_path=0, short_path_var_len = LOW_COV_INIT, short_path_cov = 1;
-    int p_path_node_num, var_len=0, p_path_cov;
+// Choose among the assembled paths that join the two anchors of a region.
+// Only the span where a path differs from the reference segment is compared
+// (common leading/trailing k-mers are excluded). Criteria, in order:
+//   1. fewest "borrowed" k-mers in that span, i.e. k-mers that occur
+//      elsewhere in the reference;
+//   2. parsimony: shortest differing span;
+//   3. smallest length difference to the reference segment;
+//   4. highest minimum k-mer coverage.
+// In diverged paralogs a path can detour through another copy's k-mers and
+// pick up that copy's alleles. The detour is as long and as well covered as
+// the true path, so the old length/coverage rule chose between them by
+// chance; its differing k-mers, however, all exist at the other copy, while
+// a genuine new allele creates k-mers absent from the reference.
+//
+// A path whose differing k-mers ALL occur elsewhere in the reference
+// ("fully borrowed") may simply reproduce another repeat copy. Such a path is
+// accepted only if
+//   (a) the reference allele it replaces is essentially absent from the
+//       reads (median coverage of the replaced reference k-mers below
+//       max(2, 15% of the single-copy depth)). An error in one repeat copy
+//       leaves k-mers that no read carries; a genuine copy-specific allele
+//       whose k-mers merely dipped below -c still has a few reads; and
+//   (b) for k-mers borrowed from exactly one other copy (paralog pairs), the
+//       coverage matches two copies rather than one: if the path were true
+//       each k-mer would now occur at this copy and at the paralog. The
+//       median of coverage / (2 x local single-copy depth) must reach
+//       BORROWED_MIN_RATIO (the Poisson likelihood break-even for 2 vs 1
+//       copies). With more copies the two hypotheses are too close to tell
+//       apart, so the test is skipped.
+// Returns 0 (reject) when (a) fails, 2 (suspect) when only (b) fails, and 1
+// otherwise. A suspect path is not necessarily wrong - the other copy may be
+// absent or different in the sample - so it is deferred: it is emitted after
+// back-fill unless back-fill or repeat resolution places a competing allele
+// within k bp (the detour case, where the true allele is a novel one that
+// sits inside the region's anchor). Paths with a novel k-mer are accepted.
+#define BORROWED_MIN_RATIO 0.7
+static int local_single_copy_depth(evaluation_t *eva, int pos_s, int pos_t);
 
-    for(i=0; i < good_term_node_num; i++){
-        p_path_node_num = path_node_num(eva->good_term_nodes[i]);
-        var_len = abs(p_path_node_num -ref_node_num) ;
-        p_path_cov = nodes_path_cov(eva, eva->good_term_nodes[i]);
-        if(var_len < short_path_var_len || (var_len == short_path_var_len && p_path_cov > short_path_cov)){
-            best_path = i;
-            short_path_var_len = var_len;
-            short_path_cov = p_path_cov;
+// *depth is the local single-copy depth for region [pos_s, pos_t]; it is
+// computed on first use (pass a value < 0 to request that).
+static int borrowed_path_acceptable(evaluation_t *eva, const uint64_t *path_kms, int from, int to,
+                                    const uint64_t *ref_kms, int ref_from, int ref_to,
+                                    int pos_s, int pos_t, int *depth_cache, int anchor_min_cov)
+{
+    if (to <= from) return 1;
+    int k = eva->k;
+    uint64_t mask = (1ULL << (k * 2)) - 1;
+    for (int j = from; j < to; j++) {
+        if (kmer_cov(min_hash_key(path_kms[j], k), mask, eva->hr) == 0) return 1;  // novel k-mer
+    }
+    if (*depth_cache < 0) *depth_cache = local_single_copy_depth(eva, pos_s, pos_t);
+    int depth = *depth_cache;
+    int n = to - from, m = 0;
+    int *ratio_x100 = NULL, *copies = NULL;
+    MALLOC(ratio_x100, n);
+    MALLOC(copies, n);
+    for (int j = from; j < to; j++) {
+        uint64_t can = min_hash_key(path_kms[j], k);
+        int c = kmer_cov(can, mask, eva->hr);
+        int cov = kmer_cov(can, mask, eva->h);
+        copies[m] = c;
+        ratio_x100[m] = depth > 0 ? (int)(100.0 * cov / ((double)(c + 1) * depth)) : 0;
+        m++;
+    }
+    int med_copies = median_int(copies, m);
+    int med_ratio = median_int(ratio_x100, m);
+    free(ratio_x100);
+    free(copies);
+
+    if (ref_to > ref_from) {
+        int *rc = NULL, nr = 0;
+        MALLOC(rc, ref_to - ref_from);
+        for (int j = ref_from; j < ref_to; j++)
+            rc[nr++] = kmer_cov(min_hash_key(ref_kms[j], k), mask, eva->h);
+        int ref_support = median_int(rc, nr);
+        free(rc);
+        int supported = ref_support >= 2 &&
+                        (depth > 0 ? ref_support >= 0.15 * depth : ref_support >= anchor_min_cov);
+        if (supported) return 0;
+    }
+    if (med_copies == 1 && depth > 0 && med_ratio < (int)(100 * BORROWED_MIN_RATIO)) return 2;
+    return 1;
+}
+
+int best_term_node(evaluation_t *eva, int pos_s, int pos_t, int good_term_node_num,
+                   int anchor_min_cov, int *suspect_out){
+    debug_print("\n ###best_term_node() \n");
+    int k = eva->k;
+    int ref_n = pos_t - pos_s + 1;
+    const uint64_t *ref_kms = eva->kms + pos_s;
+    uint64_t mask = (1ULL << (k * 2)) - 1;
+    int depth = -1;  // local single-copy depth, computed only if needed
+    // Best accepted path [0] and best suspect path [1], ranked identically.
+    int best_path[2] = { -1, -1 }, best_borrowed[2] = { INT_MAX, INT_MAX };
+    int best_span[2] = { INT_MAX, INT_MAX }, best_len_diff[2] = { INT_MAX, INT_MAX };
+    int best_cov[2] = { -1, -1 };
+
+    for (int i = 0; i < good_term_node_num; i++) {
+        int path_n = path_node_num(eva->good_term_nodes[i]);
+        uint64_t *path_kms = nodes_to_kms(eva->good_term_nodes[i], k);
+        int pre = 0;
+        while (pre < path_n && pre < ref_n && path_kms[pre] == ref_kms[pre]) pre++;
+        int suf = 0;
+        while (suf < path_n - pre && suf < ref_n - pre &&
+               path_kms[path_n - 1 - suf] == ref_kms[ref_n - 1 - suf]) suf++;
+        int borrowed = 0;
+        for (int j = pre; j < path_n - suf; j++) {
+            if (kmer_cov(min_hash_key(path_kms[j], k), mask, eva->hr) > 0) borrowed++;
+        }
+        int consistent = borrowed_path_acceptable(eva, path_kms, pre, path_n - suf,
+                                                  ref_kms, pre, ref_n - suf,
+                                                  pos_s, pos_t, &depth, anchor_min_cov);
+        free(path_kms);
+        if (!consistent) continue;
+        int g = consistent == 2;
+        int span = (path_n > ref_n ? path_n : ref_n) - pre - suf;
+        int len_diff = abs(path_n - ref_n);
+        int cov = nodes_path_cov(eva, eva->good_term_nodes[i]);
+        int better = borrowed != best_borrowed[g] ? borrowed < best_borrowed[g]
+                   : span != best_span[g]         ? span < best_span[g]
+                   : len_diff != best_len_diff[g] ? len_diff < best_len_diff[g]
+                   : cov > best_cov[g];
+        if (better) {
+            best_path[g] = i;
+            best_borrowed[g] = borrowed;
+            best_span[g] = span;
+            best_len_diff[g] = len_diff;
+            best_cov[g] = cov;
         }
     }
-    return best_path;
+    if (suspect_out) *suspect_out = best_path[0] < 0 && best_path[1] >= 0;
+    return best_path[0] >= 0 ? best_path[0] : best_path[1];
 }
 
 int extent_var_loc(evaluation_t *eva, uint64_t *kms, var_location *var_loc, int assem_min_cov, int dis){ 
@@ -1420,6 +1639,29 @@ static evaluation_t *analysis_ref_seq(evaluation_t *eva, const char *fn, int max
         // -c opens low-coverage candidates; -a closes them with assembly-usable anchors.
         int anchor_min_cov = assem_min_cov > 0 ? assem_min_cov : min_cov;
         
+        // Contig-wide single-copy depth: median coverage of k-mers that occur
+        // once in the reference (sampled every 7th k-mer to bound the cost).
+        {
+            uint64_t *hist = NULL;
+            long n_hist = 0;
+            CALLOC(hist, KC_MAX + 1);
+            for (int jj = 0; jj < km_num; jj += 7) {
+                uint64_t can = min_hash_key(kms[jj], k);
+                if (kmer_cov(can, mask, eva->hr) != 1) continue;
+                int c = kmer_cov(can, mask, eva->h);
+                if (c <= 0) continue;
+                hist[c]++;
+                n_hist++;
+            }
+            long acc = 0;
+            eva->contig_depth = 0;
+            for (int c = 1; c <= KC_MAX && n_hist > 0; c++) {
+                acc += (long)hist[c];
+                if (acc * 2 >= n_hist) { eva->contig_depth = c; break; }
+            }
+            free(hist);
+        }
+
         // Find variation locations for this sequence
         int j = 0;
         while(j < km_num) {
@@ -1636,17 +1878,25 @@ void apply_variations(evaluation_t *eva, const char *ref_file, const char *outpu
 // by re-reading the current reference FASTA.
 // ===================================================================
 typedef struct {
-    u64map_t *kpos;              // canonical k-mer -> encoded (contig,pos,strand) or ambiguous
+    u64map_t *kpos;              // canonical k-mer -> encoded (contig,pos,strand), or
+                                 // REFPOS_AMBIG_BIT | index into occ_* for multi-copy k-mers
     char **contig_names;         // contig display names (NUL-terminated)
     unsigned char **contig_seqs; // contig sequences, uppercase ACGT/N, 0-based
     uint32_t *contig_lens;       // sequence lengths
     int n_contigs;
     int k;
+    // Every occurrence of every multi-copy canonical k-mer, sorted by k-mer.
+    // occ_can[i] is the canonical k-mer, occ_pos[i] its packed position.
+    uint64_t *occ_can;
+    uint64_t *occ_pos;
+    size_t n_occ;
 } ref_pos_ctx_t;
 
 static void ref_pos_ctx_free(ref_pos_ctx_t *ctx) {
     if (ctx == NULL) return;
     if (ctx->kpos) u64map_destroy(ctx->kpos);
+    free(ctx->occ_can);
+    free(ctx->occ_pos);
     if (ctx->contig_names) {
         for (int i = 0; i < ctx->n_contigs; i++) free(ctx->contig_names[i]);
         free(ctx->contig_names);
@@ -1657,6 +1907,68 @@ static void ref_pos_ctx_free(ref_pos_ctx_t *ctx) {
     }
     if (ctx->contig_lens) free(ctx->contig_lens);
     memset(ctx, 0, sizeof(*ctx));
+}
+
+typedef struct { uint64_t can, pos; } refpos_occ_t;
+
+static int refpos_occ_cmp(const void *a, const void *b)
+{
+    const refpos_occ_t *x = (const refpos_occ_t *)a, *y = (const refpos_occ_t *)b;
+    if (x->can != y->can) return x->can < y->can ? -1 : 1;
+    if (x->pos != y->pos) return x->pos < y->pos ? -1 : 1;
+    return 0;
+}
+
+// Second indexing pass: record every occurrence of the k-mers that the first
+// pass marked ambiguous, so multi-copy anchors can be resolved to all of
+// their candidate loci. The map value of such a k-mer becomes
+// REFPOS_AMBIG_BIT | (index of its first entry in occ_can/occ_pos).
+static int ref_pos_ctx_index_repeats(ref_pos_ctx_t *ctx)
+{
+    int k = ctx->k;
+    uint64_t mask = (1ULL << (k * 2)) - 1;
+    size_t n = 0, cap = 0;
+    refpos_occ_t *occ = NULL;
+    for (int cidx = 0; cidx < ctx->n_contigs; cidx++) {
+        const unsigned char *s = ctx->contig_seqs[cidx];
+        int l = (int)ctx->contig_lens[cidx];
+        uint64_t y = 0;
+        int len = 0;
+        for (int i = 0; i < l; i++) {
+            int c = seq_nt4_table[s[i]];
+            if (c >= 4) { y = 0; len = 0; continue; }
+            y = ((y << 2) | (uint64_t)c) & mask;
+            if (++len < k) continue;
+            uint64_t can = min_hash_key(y, k);
+            khint_t it = u64map_get(ctx->kpos, can);
+            if (it == kh_end(ctx->kpos) || !(kh_val(ctx->kpos, it) & REFPOS_AMBIG_BIT)) continue;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 1024;
+                refpos_occ_t *tmp = realloc(occ, cap * sizeof(*occ));
+                if (tmp == NULL) { free(occ); return -1; }
+                occ = tmp;
+            }
+            occ[n].can = can;
+            occ[n].pos = refpos_encode(cidx, (uint32_t)(i - k + 2), (y == can) ? 0 : 1);
+            n++;
+        }
+    }
+    if (n == 0) { free(occ); return 0; }
+    qsort(occ, n, sizeof(*occ), refpos_occ_cmp);
+    ctx->occ_can = malloc(n * sizeof(uint64_t));
+    ctx->occ_pos = malloc(n * sizeof(uint64_t));
+    if (ctx->occ_can == NULL || ctx->occ_pos == NULL) { free(occ); return -1; }
+    for (size_t i = 0; i < n; i++) {
+        ctx->occ_can[i] = occ[i].can;
+        ctx->occ_pos[i] = occ[i].pos;
+        if (i == 0 || occ[i].can != occ[i - 1].can) {
+            khint_t it = u64map_get(ctx->kpos, occ[i].can);
+            kh_val(ctx->kpos, it) = REFPOS_AMBIG_BIT | (uint64_t)i;
+        }
+    }
+    ctx->n_occ = n;
+    free(occ);
+    return 0;
 }
 
 // Re-read the reference FASTA and build a canonical-kmer -> position map
@@ -1720,7 +2032,34 @@ static int ref_pos_ctx_build(const char *path, int k, ref_pos_ctx_t *ctx) {
     }
     kseq_destroy(seq);
     gzclose(fp);
+    if (ref_pos_ctx_index_repeats(ctx) != 0) {
+        ref_pos_ctx_free(ctx);
+        return -1;
+    }
     return 0;
+}
+
+// Return every reference occurrence of canonical k-mer `can`.
+// Up to max_out packed positions are written to out. Returns the total
+// number of occurrences (0 when absent).
+static int refpos_occurrences(ref_pos_ctx_t *ctx, uint64_t can, uint64_t *out, int max_out)
+{
+    if (ctx == NULL || ctx->kpos == NULL) return 0;
+    khint_t it = u64map_get(ctx->kpos, can);
+    if (it == kh_end(ctx->kpos)) return 0;
+    uint64_t v = kh_val(ctx->kpos, it);
+    if (!(v & REFPOS_AMBIG_BIT)) {
+        if (max_out > 0) out[0] = v;
+        return 1;
+    }
+    if (ctx->occ_can == NULL) return 0;
+    size_t i = (size_t)(v & ~REFPOS_AMBIG_BIT);
+    int n = 0;
+    while (i + (size_t)n < ctx->n_occ && ctx->occ_can[i + n] == can) {
+        if (n < max_out) out[n] = ctx->occ_pos[i + n];
+        n++;
+    }
+    return n;
 }
 
 // Reverse-complement an ACGT string in place.
@@ -1740,51 +2079,67 @@ static inline void acgt_revcomp_inplace(unsigned char *s, int n) {
     }
 }
 
-// Emit one back-fill novel sequence as a VCF record (SOURCE=BACKFILL) when
-// both anchors resolve uniquely onto the same contig with consistent strand.
-// Returns 1 if a record was written, 0 otherwise.
-//   left_anchor_can / right_anchor_can : canonical forms of the two anchors.
-//   left_walk_fwd / right_walk_fwd     : fwd encodings (walk orientation) of
-//                                        left_path[lpl-1] and right_path[rpl-1].
-//   assembled_seq  : NUL-terminated ACGT string, length == seq_len == k+lpl+rpl.
-static int emit_backfill_vcf(evaluation_t *eva, ref_pos_ctx_t *ctx,
-                             uint64_t left_anchor_can, uint64_t left_walk_fwd,
-                             uint64_t right_anchor_can, uint64_t right_walk_fwd,
-                             const unsigned char *assembled_seq, int seq_len,
-                             int path_cov)
-{
-    if (eva == NULL || eva->vcf_out == NULL || ctx == NULL || ctx->kpos == NULL) return 0;
-    int k = eva->k;
+// One placement of an assembled alt path onto the reference: the two anchor
+// k-mers resolved to a specific locus, with normalised VCF alleles.
+typedef struct {
+    int cidx;
+    uint32_t L_pos, R_pos;  // 1-based leftmost base of left/right anchor (fwd strand)
+    uint32_t vcf_pos;
+    char *ref, *alt;        // normalised alleles (owned)
+    int r_len, a_len;
+    const char *var_type;
+    int event;              // owning repeat event (repeat resolution only)
+    int link_alt, link_ref; // read-linkage evidence (repeat resolution only)
+} bf_locus_t;
 
+static void bf_locus_free(bf_locus_t *loc)
+{
+    if (loc == NULL) return;
+    free(loc->ref);
+    free(loc->alt);
+    loc->ref = loc->alt = NULL;
+}
+
+// Place an assembled walk onto the reference using one specific occurrence
+// of each anchor (packed positions from the reference index).
+//   left_walk_is_can / right_walk_is_can : whether the anchor k-mer in walk
+//       orientation equals its canonical form.
+//   assembled_seq : walk-orientation ACGT string of length seq_len, whose
+//       first and last k-mers are the anchors.
+//   max_span_diff : when > 0, reject placements whose reference span differs
+//       from seq_len by more than this (pairs anchors from different copies).
+// Returns 1 and fills *out on success, 0 when the placement is inconsistent
+// or yields no change.
+static int backfill_build_locus(ref_pos_ctx_t *ctx, int k,
+                                uint64_t l_packed, int left_walk_is_can,
+                                uint64_t r_packed, int right_walk_is_can,
+                                const unsigned char *assembled_seq, int seq_len,
+                                int max_span_diff, bf_locus_t *out)
+{
     int l_cidx = 0, r_cidx = 0, l_strand = 0, r_strand = 0;
     uint32_t l_pos = 0, r_pos = 0;
-    int l_ok = u64map_refpos_lookup(ctx->kpos, left_anchor_can, &l_cidx, &l_pos, &l_strand);
-    int r_ok = u64map_refpos_lookup(ctx->kpos, right_anchor_can, &r_cidx, &r_pos, &r_strand);
-    if (l_ok != 1 || r_ok != 1) return 0;           // unknown or ambiguous
-    if (l_cidx != r_cidx) return 0;                  // anchors on different contigs
-    if (left_anchor_can == right_anchor_can) return 0; // self-loop / palindrome
+    refpos_decode(l_packed, &l_cidx, &l_pos, &l_strand);
+    refpos_decode(r_packed, &r_cidx, &r_pos, &r_strand);
+    if (l_cidx != r_cidx || l_cidx < 0 || l_cidx >= ctx->n_contigs) return 0;
 
-    // Determine whether the walk orientation matches the reference forward strand.
-    // For the left anchor: walk_matches_ref_fwd <=> (left_walk_fwd == left_anchor_can) XOR (l_strand == 1) == 0.
-    int left_walk_is_can  = (left_walk_fwd  == left_anchor_can);
-    int right_walk_is_can = (right_walk_fwd == right_anchor_can);
-    int l_walk_on_fwd = (left_walk_is_can  ? (l_strand == 0) : (l_strand == 1));
-    int r_walk_on_fwd = (right_walk_is_can ? (r_strand == 0) : (r_strand == 1));
+    // Walk orientation relative to the reference forward strand, per anchor.
+    int l_walk_on_fwd = left_walk_is_can  ? (l_strand == 0) : (l_strand == 1);
+    int r_walk_on_fwd = right_walk_is_can ? (r_strand == 0) : (r_strand == 1);
     if (l_walk_on_fwd != r_walk_on_fwd) return 0;   // inconsistent strand
 
     int on_fwd = l_walk_on_fwd;
-    uint32_t L_pos, R_pos;
-    if (on_fwd) { L_pos = l_pos; R_pos = r_pos; }
-    else        { L_pos = r_pos; R_pos = l_pos; }
+    uint32_t L_pos = on_fwd ? l_pos : r_pos;
+    uint32_t R_pos = on_fwd ? r_pos : l_pos;
     if (R_pos <= L_pos) return 0;                   // inconsistent ordering
 
     // Reference span [L_pos .. R_pos + k - 1] (1-based inclusive).
     uint32_t contig_len = ctx->contig_lens[l_cidx];
-    if (R_pos + (uint32_t)k - 1 > contig_len) return 0;
-    int ref_span = (int)(R_pos - L_pos) + k;
-    if (ref_span < k || seq_len < k) return 0;
+    if ((uint64_t)R_pos + (uint64_t)k - 1 > contig_len) return 0;
+    int64_t span64 = (int64_t)(R_pos - L_pos) + k;
+    if (span64 > INT_MAX || seq_len < k) return 0;
+    int ref_span = (int)span64;
+    if (max_span_diff > 0 && llabs((long long)ref_span - seq_len) > max_span_diff) return 0;
 
-    // Build REF and ALT strings.
     unsigned char *REF = malloc((size_t)ref_span + 1);
     unsigned char *ALT = malloc((size_t)seq_len + 1);
     if (REF == NULL || ALT == NULL) { free(REF); free(ALT); return 0; }
@@ -1794,8 +2149,7 @@ static int emit_backfill_vcf(evaluation_t *eva, ref_pos_ctx_t *ctx,
     ALT[seq_len] = '\0';
     if (!on_fwd) acgt_revcomp_inplace(ALT, seq_len);
 
-    // Sanity: first k chars of ALT must equal ref[L_pos..L_pos+k-1], and
-    // last k chars of ALT must equal ref[R_pos..R_pos+k-1]. Skip on mismatch.
+    // Sanity: ALT must start and end with the reference anchor sequences.
     if (memcmp(REF, ALT, (size_t)k) != 0 ||
         memcmp(REF + ref_span - k, ALT + seq_len - k, (size_t)k) != 0) {
         free(REF); free(ALT); return 0;
@@ -1807,37 +2161,1178 @@ static int emit_backfill_vcf(evaluation_t *eva, ref_pos_ctx_t *ctx,
     int head  = 0;
     while (r_len > 1 && a_len > 1 && REF[r_len - 1] == ALT[a_len - 1]) { r_len--; a_len--; }
     while (r_len > 1 && a_len > 1 && REF[head] == ALT[head])          { r_len--; a_len--; head++; }
-
     if (r_len == a_len && memcmp(REF + head, ALT + head, (size_t)r_len) == 0) {
         free(REF); free(ALT); return 0;
     }
-    uint32_t vcf_pos = L_pos + (uint32_t)head;
 
-    const char *var_type = "SUB";
-    if (a_len > r_len)      var_type = "INS";
-    else if (a_len < r_len) var_type = "DEL";
-
-    if (vcf_pos > (uint32_t)INT_MAX ||
-        !record_variation(eva, ctx->contig_names[l_cidx], (int)vcf_pos,
-                          (const char *)REF + head, (size_t)r_len,
-                          (const char *)ALT + head, (size_t)a_len,
-                          var_type)) {
-        free(REF);
-        free(ALT);
-        return 0;
-    }
-
-    // Emit VCF record.
-    fprintf(eva->vcf_out, "%s\t%u\t.\t", ctx->contig_names[l_cidx], vcf_pos);
-    fwrite(REF + head, 1, (size_t)r_len, eva->vcf_out);
-    fprintf(eva->vcf_out, "\t");
-    fwrite(ALT + head, 1, (size_t)a_len, eva->vcf_out);
-    fprintf(eva->vcf_out, "\t.\tPASS\tKMER_COV=%d;VARTYPE=%s;SOURCE=BACKFILL\n",
-            path_cov, var_type);
-
+    memset(out, 0, sizeof(*out));
+    out->cidx = l_cidx;
+    out->L_pos = L_pos;
+    out->R_pos = R_pos;
+    out->vcf_pos = L_pos + (uint32_t)head;
+    out->ref = pgf_strndup((const char *)REF + head, (size_t)r_len);
+    out->alt = pgf_strndup((const char *)ALT + head, (size_t)a_len);
+    out->r_len = r_len;
+    out->a_len = a_len;
+    out->var_type = a_len > r_len ? "INS" : (a_len < r_len ? "DEL" : "SUB");
+    out->event = -1;
     free(REF);
     free(ALT);
     return 1;
+}
+
+// True when [pos, pos+span) overlaps a variation already recorded for chrom.
+static int variation_overlaps(const evaluation_t *eva, const char *chrom, int pos, int span)
+{
+    if (span < 1) span = 1;
+    int end = pos + span - 1;
+    for (int i = 0; i < eva->var_count; i++) {
+        const variation_t *v = &eva->variations[i];
+        if (v->chrom == NULL || v->ref == NULL || strcmp(v->chrom, chrom) != 0) continue;
+        int vspan = (int)strlen(v->ref);
+        if (vspan < 1) vspan = 1;
+        if (pos <= v->pos + vspan - 1 && v->pos <= end) return 1;
+    }
+    return 0;
+}
+
+// Write one VCF data line. With apply != 0 the variant is first recorded for
+// --fix; the line is written only when recording succeeds (no duplicate or
+// overlapping variant). Returns 1 if a line was written.
+static int write_vcf_record(evaluation_t *eva, const char *chrom, uint32_t pos,
+                            const char *ref, int r_len, const char *alt, int a_len,
+                            const char *var_type, const char *filter,
+                            const char *info, int apply)
+{
+    if (eva == NULL || eva->vcf_out == NULL || pos > (uint32_t)INT_MAX) return 0;
+    if (apply) {
+        if (!record_variation(eva, chrom, (int)pos, ref, (size_t)r_len, alt, (size_t)a_len, var_type))
+            return 0;
+    } else if (variation_overlaps(eva, chrom, (int)pos, r_len)) {
+        return 0;
+    } else {
+        variation_list_push(&eva->noapply, &eva->n_noapply, &eva->cap_noapply, chrom, (int)pos,
+                            ref, (size_t)r_len, alt, (size_t)a_len, var_type);
+    }
+    fprintf(eva->vcf_out, "%s\t%u\t.\t", chrom, pos);
+    fwrite(ref, 1, (size_t)r_len, eva->vcf_out);
+    fputc('\t', eva->vcf_out);
+    fwrite(alt, 1, (size_t)a_len, eva->vcf_out);
+    fprintf(eva->vcf_out, "\t.\t%s\t%s\n", filter, info);
+    return 1;
+}
+
+// Emit the VARCALL records that were held back during variant analysis,
+// unless a back-fill / repeat record (applied or not) lies within k bp: then
+// the held-back path was most likely a detour through another repeat copy
+// around the true, novel allele. Frees the per-iteration lists.
+static void flush_deferred_varcalls(evaluation_t *eva)
+{
+    int k = eva->k, emitted = 0, superseded = 0;
+    for (int i = 0; i < eva->n_deferred; i++) {
+        const variation_t *v = &eva->deferred[i];
+        int span = (int)strlen(v->ref);
+        if (span < 1) span = 1;
+        int near = variation_overlaps(eva, v->chrom, v->pos - k, span + 2 * k);
+        for (int j = 0; j < eva->n_noapply && !near; j++) {
+            const variation_t *w = &eva->noapply[j];
+            int wspan = (int)strlen(w->ref);
+            if (wspan < 1) wspan = 1;
+            near = strcmp(w->chrom, v->chrom) == 0 &&
+                   v->pos - k <= w->pos + wspan - 1 && w->pos <= v->pos + span - 1 + k;
+        }
+        if (near) { superseded++; continue; }
+        if (eva->vcf_out != NULL &&
+            record_variation(eva, v->chrom, v->pos, v->ref, strlen(v->ref), v->alt, strlen(v->alt), v->type)) {
+            fprintf(eva->vcf_out, "%s\t%d\t.\t%s\t%s\t.\tPASS\tKMER_COV=%d;VARTYPE=%s;SOURCE=VARCALL\n",
+                    v->chrom, v->pos, v->ref, v->alt, eva->deferred_cov[i], v->type);
+            emitted++;
+        }
+    }
+    if (eva->n_deferred > 0) {
+        fprintf(stderr, "Held-back repeat-copy VARCALL records (iter %d): emitted=%d, superseded=%d\n",
+                eva->iteration, emitted, superseded);
+    }
+    variation_list_free(&eva->deferred, &eva->n_deferred, &eva->cap_deferred);
+    free(eva->deferred_cov);
+    eva->deferred_cov = NULL;
+    variation_list_free(&eva->noapply, &eva->n_noapply, &eva->cap_noapply);
+}
+
+static int write_backfill_locus(evaluation_t *eva, ref_pos_ctx_t *ctx,
+                                const bf_locus_t *loc, int path_cov)
+{
+    char info[128];
+    snprintf(info, sizeof(info), "KMER_COV=%d;VARTYPE=%s;SOURCE=BACKFILL", path_cov, loc->var_type);
+    return write_vcf_record(eva, ctx->contig_names[loc->cidx], loc->vcf_pos,
+                            loc->ref, loc->r_len, loc->alt, loc->a_len,
+                            loc->var_type, "PASS", info, 1);
+}
+
+// Emit one back-fill novel sequence as a VCF record (SOURCE=BACKFILL) when
+// both anchors resolve uniquely onto the same contig with consistent strand.
+// Returns 1 if a record was written, 0 otherwise.
+//   left_anchor_can / right_anchor_can : canonical forms of the two anchors.
+//   left_walk_fwd / right_walk_fwd     : fwd encodings (walk orientation) of
+//                                        left_path[lpl-1] and right_path[rpl-1].
+//   assembled_seq  : NUL-terminated ACGT string, length == seq_len == k+lpl+rpl.
+static int __attribute__((unused)) emit_backfill_vcf(evaluation_t *eva, ref_pos_ctx_t *ctx,
+                             uint64_t left_anchor_can, uint64_t left_walk_fwd,
+                             uint64_t right_anchor_can, uint64_t right_walk_fwd,
+                             const unsigned char *assembled_seq, int seq_len,
+                             int path_cov)
+{
+    if (eva == NULL || eva->vcf_out == NULL || ctx == NULL || ctx->kpos == NULL) return 0;
+    if (left_anchor_can == right_anchor_can) return 0; // self-loop / palindrome
+    uint64_t l_packed = 0, r_packed = 0;
+    if (refpos_occurrences(ctx, left_anchor_can, &l_packed, 1) != 1 ||
+        refpos_occurrences(ctx, right_anchor_can, &r_packed, 1) != 1) {
+        return 0;                                    // unknown or multi-copy
+    }
+    bf_locus_t loc;
+    if (!backfill_build_locus(ctx, eva->k,
+                              l_packed, left_walk_fwd == left_anchor_can,
+                              r_packed, right_walk_fwd == right_anchor_can,
+                              assembled_seq, seq_len,
+                              (eva->backfill_max_ext > 0 ? eva->backfill_max_ext : 1000) + eva->k,
+                              &loc)) {
+        return 0;
+    }
+    int ok = write_backfill_locus(eva, ctx, &loc, path_cov);
+    bf_locus_free(&loc);
+    return ok;
+}
+
+// ===================================================================
+// Repeat resolution
+//
+// Two classes of variation are invisible to the coverage-drop detector and
+// to plain back-fill:
+//
+//  1. Variants carried by only some copies of a multi-copy repeat (rRNA
+//     operons, IS elements, paralogs). The reference k-mers keep the
+//     coverage of the unchanged copies, so no low-coverage region opens.
+//     Back-fill assembles the alt allele, but its anchors are multi-copy
+//     k-mers, so the allele has several candidate loci.
+//  2. Length changes of tandem arrays at least one unit longer than k.
+//     Such arrays contain repeated internal k-mers; adding or removing a
+//     unit creates no novel k-mer at all.
+//
+// Both are resolved from one read-level pass over the NGS files:
+//
+//  * Every placement of a multi-copy back-fill path is a candidate locus.
+//    Reference k-mers within repeat_window bp of a locus that are unique in
+//    the reference act as copy-specific markers. A read (or read pair) that
+//    contains an alt-allele k-mer and a marker of locus L links the alt
+//    allele to L; one with a ref-allele k-mer and the marker links the ref
+//    allele to L. Loci are called from those links; the coverage ratio of
+//    alt to ref k-mers estimates how many copies carry the alt, which lets
+//    a single unlinked copy be inferred by elimination. Loci that remain
+//    undecidable are written with FILTER=RepeatAmbiguous and are not
+//    applied by --fix, instead of being silently dropped or guessed.
+//
+//  * Each tandem array is bracketed by the nearest reference-unique k-mers.
+//    Reads containing both flank k-mers report the sample's sequence
+//    between them; when the consensus differs from the reference, the
+//    difference is emitted (SOURCE=TANDEM).
+// ===================================================================
+
+#define REPEAT_MAX_COPIES     32    // anchors with more occurrences are not placed
+#define REPEAT_MAX_ALLELE_KMERS 256 // cap on alt/ref allele k-mers per event
+#define REPEAT_MIN_LINK       2     // linking fragments needed to decide a copy
+#define REPEAT_LINK_FRAC      0.8   // fraction of links that must agree
+#define REPEAT_COPY_TOL       0.3   // max distance of the coverage-ratio copy
+                                    // estimate from an integer to be used
+#define BACKFILL_REF_SUPPORT_FRAC 0.25 // single-copy back-fill alleles are not
+                                    // applied when the replaced reference
+                                    // allele has at least this fraction of the
+                                    // alt allele's coverage
+#define TR_MAX_PERIOD         60    // longest tandem unit examined
+#define TR_MAX_SEGMENT        400   // longest reference segment between flanks
+#define TR_FLANK_SEARCH       20    // bp searched outward for a unique flank k-mer
+#define TR_MIN_SUPPORT        3     // spanning reads supporting the new allele
+#define TR_MIN_FRAC           0.7   // fraction of spanning reads that must agree
+#define TR_MAX_ALLELES        200   // spanning reads stored per array
+#define TR_PARTIAL_FLANK      12    // bases of the second flank required when
+                                    // only one full flank k-mer is in the read
+#define TAG_BLOOM_BITS        26
+
+enum { TAG_ALT = 0, TAG_REF = 1, TAG_MARKER = 2, TAG_TR_LEFT = 3, TAG_TR_RIGHT = 4 };
+
+typedef struct {
+    int first_locus, n_loci; // candidate loci in repeat_ctx_t.loci
+    int path_cov;            // NGS coverage of the back-fill start k-mer
+    int alt_cov, ref_cov;    // median NGS coverage of alt / ref allele k-mers
+    int alt_copies;          // estimated number of copies carrying the alt
+    int copies_certain;      // alt_copies is close enough to an integer to use
+} rep_event_t;
+
+typedef struct {
+    int cidx;
+    uint32_t a, b;           // 0-based reference segment [a, b) between flanks
+    int period;
+    uint64_t lf_can, rf_can; // canonical flank k-mers
+    int lf_fwd_is_can, rf_fwd_is_can;
+    char lf_seq[33], rf_seq[33]; // flank k-mers, reference strand
+    char **alleles;          // segments observed in spanning reads (ref strand)
+    int n_alleles, cap_alleles;
+} tr_locus_t;
+
+typedef struct {
+    bf_locus_t *loci;        int n_loci, cap_loci;
+    rep_event_t *events;     int n_events, cap_events;
+    uint64_t *ev_kmers;      // alt-allele k-mers (canonical) of all events
+    int *ev_kmer_event;      int n_ev_kmers, cap_ev_kmers;
+    tr_locus_t *trs;         int n_trs, cap_trs;
+} repeat_ctx_t;
+
+static void repeat_ctx_free(repeat_ctx_t *rc)
+{
+    if (rc == NULL) return;
+    for (int i = 0; i < rc->n_loci; i++) bf_locus_free(&rc->loci[i]);
+    free(rc->loci);
+    free(rc->events);
+    free(rc->ev_kmers);
+    free(rc->ev_kmer_event);
+    for (int i = 0; i < rc->n_trs; i++) {
+        for (int j = 0; j < rc->trs[i].n_alleles; j++) free(rc->trs[i].alleles[j]);
+        free(rc->trs[i].alleles);
+    }
+    free(rc->trs);
+    memset(rc, 0, sizeof(*rc));
+}
+
+static int cmp_int(const void *a, const void *b)
+{
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+static int median_int(int *v, int n)
+{
+    if (n <= 0) return 0;
+    qsort(v, (size_t)n, sizeof(int), cmp_int);
+    return v[n / 2];
+}
+
+// Canonical k-mers of s[0..len), in order; positions spanning a non-ACGT
+// base are skipped. Returns the number written (at most max_out).
+static int seq_canonical_kmers(const unsigned char *s, int len, int k,
+                               uint64_t *out, int max_out)
+{
+    uint64_t x0 = 0, x1 = 0, mask = (1ULL << (k * 2)) - 1, shift = (uint64_t)(k - 1) * 2;
+    int l = 0, n = 0;
+    for (int i = 0; i < len && n < max_out; i++) {
+        int c = seq_nt4_table[s[i]];
+        if (c >= 4) { l = 0; x0 = x1 = 0; continue; }
+        x0 = (x0 << 2 | (uint64_t)c) & mask;
+        x1 = x1 >> 2 | (uint64_t)(3 - c) << shift;
+        if (++l >= k) out[n++] = x0 < x1 ? x0 : x1;
+    }
+    return n;
+}
+
+// Canonical k-mer starting at 0-based position pos of a contig. Returns 0
+// when the window holds a non-ACGT base. *fwd_is_can tells whether the
+// forward-strand k-mer is the canonical one.
+static int contig_kmer_at(const ref_pos_ctx_t *ctx, int cidx, int64_t pos, int k,
+                          uint64_t *can, int *fwd_is_can)
+{
+    if (pos < 0 || pos + k > (int64_t)ctx->contig_lens[cidx]) return 0;
+    const unsigned char *s = ctx->contig_seqs[cidx] + pos;
+    uint64_t y = 0;
+    for (int i = 0; i < k; i++) {
+        int c = seq_nt4_table[s[i]];
+        if (c >= 4) return 0;
+        y = (y << 2) | (uint64_t)c;
+    }
+    *can = min_hash_key(y, k);
+    if (fwd_is_can) *fwd_is_can = (*can == y);
+    return 1;
+}
+
+static int locus_same(const bf_locus_t *a, const bf_locus_t *b)
+{
+    return a->cidx == b->cidx && a->vcf_pos == b->vcf_pos &&
+           a->r_len == b->r_len && a->a_len == b->a_len &&
+           strcmp(a->ref, b->ref) == 0 && strcmp(a->alt, b->alt) == 0;
+}
+
+// Register a back-fill path with several candidate loci as a repeat event.
+// Ownership of cand[] strings moves into rc.
+static void repeat_register_event(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx_t *rc,
+                                  bf_locus_t *cand, int nc,
+                                  const unsigned char *seq, int seq_len, int path_cov)
+{
+    int k = eva->k;
+    uint64_t mask = (1ULL << (k * 2)) - 1;
+    int ev = rc->n_events;
+    if (rc->n_events == rc->cap_events) {
+        rc->cap_events = rc->cap_events ? rc->cap_events * 2 : 16;
+        REALLOC(rc->events, rc->cap_events);
+    }
+    rep_event_t *e = &rc->events[rc->n_events++];
+    memset(e, 0, sizeof(*e));
+    e->first_locus = rc->n_loci;
+    e->n_loci = nc;
+    e->path_cov = path_cov;
+    for (int i = 0; i < nc; i++) {
+        if (rc->n_loci == rc->cap_loci) {
+            rc->cap_loci = rc->cap_loci ? rc->cap_loci * 2 : 32;
+            REALLOC(rc->loci, rc->cap_loci);
+        }
+        cand[i].event = ev;
+        rc->loci[rc->n_loci++] = cand[i];
+    }
+
+    int nk = seq_len - k + 1;
+    uint64_t *kms = NULL;
+    int *covs = NULL;
+    MALLOC(kms, nk > 0 ? nk : 1);
+    MALLOC(covs, nk > 0 ? nk : 1);
+
+    // Alt-allele k-mers: interior k-mers of the walk that are absent from
+    // the reference (the first and last k-mers are the anchors).
+    int got = seq_canonical_kmers(seq, seq_len, k, kms, nk);
+    int nc_alt = 0;
+    for (int i = 1; i + 1 < got && nc_alt < REPEAT_MAX_ALLELE_KMERS; i++) {
+        if (kmer_cov(kms[i], mask, eva->hr) > 0) continue;
+        if (rc->n_ev_kmers == rc->cap_ev_kmers) {
+            rc->cap_ev_kmers = rc->cap_ev_kmers ? rc->cap_ev_kmers * 2 : 256;
+            REALLOC(rc->ev_kmers, rc->cap_ev_kmers);
+            REALLOC(rc->ev_kmer_event, rc->cap_ev_kmers);
+        }
+        rc->ev_kmers[rc->n_ev_kmers] = kms[i];
+        rc->ev_kmer_event[rc->n_ev_kmers] = ev;
+        rc->n_ev_kmers++;
+        covs[nc_alt++] = kmer_cov(kms[i], mask, eva->h);
+    }
+    e->alt_cov = median_int(covs, nc_alt);
+    free(kms);
+    free(covs);
+
+    // Ref-allele k-mers at the first locus (identical copies share them).
+    const bf_locus_t *l0 = &rc->loci[e->first_locus];
+    int n_ref = (int)(l0->R_pos - l0->L_pos) - 1;
+    if (n_ref > REPEAT_MAX_ALLELE_KMERS) n_ref = REPEAT_MAX_ALLELE_KMERS;
+    int nc_ref = 0;
+    if (n_ref > 0) {
+        MALLOC(covs, n_ref);
+        for (int i = 0; i < n_ref; i++) {
+            uint64_t can;
+            if (!contig_kmer_at(ctx, l0->cidx, (int64_t)l0->L_pos + i, k, &can, NULL)) continue;
+            covs[nc_ref++] = kmer_cov(can, mask, eva->h);
+        }
+        e->ref_cov = median_int(covs, nc_ref);
+        free(covs);
+    }
+
+    double f = (e->alt_cov + e->ref_cov) > 0
+             ? (double)e->alt_cov / (double)(e->alt_cov + e->ref_cov) : 0.0;
+    double x = nc * f;
+    e->alt_copies = (int)(x + 0.5);
+    if (e->alt_copies < 1) e->alt_copies = 1;
+    if (e->alt_copies > nc) e->alt_copies = nc;
+    // The copy count is only trusted when the ratio lands near an integer.
+    e->copies_certain = fabs(x - e->alt_copies) <= REPEAT_COPY_TOL;
+    eva->n_rep_events++;
+}
+
+static int unique_kmer_at(ref_pos_ctx_t *ctx, int cidx, int64_t pos, int k,
+                          uint64_t *can, int *fwd_is_can);
+
+// Median NGS coverage of the interior k-mers of a walk that are absent from
+// the reference (the alt-allele k-mers).
+static int walk_alt_cov(evaluation_t *eva, const unsigned char *seq, int seq_len)
+{
+    int k = eva->k, nk = seq_len - k + 1, n = 0;
+    uint64_t mask = (1ULL << (k * 2)) - 1;
+    if (nk < 3) return 0;
+    uint64_t *kms = NULL;
+    int *covs = NULL;
+    MALLOC(kms, nk);
+    MALLOC(covs, nk);
+    int got = seq_canonical_kmers(seq, seq_len, k, kms, nk);
+    for (int i = 1; i + 1 < got; i++) {
+        if (kmer_cov(kms[i], mask, eva->hr) > 0) continue;
+        covs[n++] = kmer_cov(kms[i], mask, eva->h);
+    }
+    int med = median_int(covs, n);
+    free(kms);
+    free(covs);
+    return med;
+}
+
+// Median NGS coverage of the reference k-mers an allele replaces at a locus,
+// counting only k-mers that are unique in the reference (shared ones are
+// legitimately covered by other copies). Returns -1 when there are none.
+static int locus_ref_unique_support(evaluation_t *eva, ref_pos_ctx_t *ctx, const bf_locus_t *loc)
+{
+    int k = eva->k;
+    uint64_t mask = (1ULL << (k * 2)) - 1;
+    int64_t n_int = (int64_t)loc->R_pos - (int64_t)loc->L_pos - 1;
+    if (n_int <= 0) return -1;
+    if (n_int > REPEAT_MAX_ALLELE_KMERS) n_int = REPEAT_MAX_ALLELE_KMERS;
+    int *covs = NULL, n = 0;
+    MALLOC(covs, n_int);
+    for (int64_t p = loc->L_pos; p < (int64_t)loc->L_pos + n_int; p++) {
+        uint64_t can;
+        if (!unique_kmer_at(ctx, loc->cidx, p, k, &can, NULL)) continue;
+        covs[n++] = kmer_cov(can, mask, eva->h);
+    }
+    int med = n > 0 ? median_int(covs, n) : -1;
+    free(covs);
+    return med;
+}
+
+// Walk-orientation 2-bit encoding of s[0..k).
+static uint64_t encode_kmer(const unsigned char *s, int k)
+{
+    uint64_t y = 0;
+    for (int i = 0; i < k; i++) y = (y << 2) | (uint64_t)(seq_nt4_table[s[i]] & 3);
+    return y;
+}
+
+// Place a back-fill path that is anchored on both sides.
+//
+// The walk stops at the first reference k-mer on each side. When repeat
+// copies diverge exactly at that anchor's outermost base, the reads cannot
+// tell which copy the allele belongs to (the linking k-mer would be k+1 long)
+// and the walk's anchor is an arbitrary pick. Every "sibling" anchor - the
+// same k-mer with another outermost base that is a reference k-mer covered by
+// the reads - is therefore treated as an alternative anchor. A placement
+// through a sibling is kept only if it yields the same REF/ALT alleles as a
+// placement through the walk's own anchors (the same allele on another copy).
+//
+// All anchor occurrences are paired into consistent placements. A single
+// placement is emitted directly (SOURCE=BACKFILL); several placements become
+// a repeat event for read-level resolution. Returns 1 if a PASS record was
+// written now.
+static int backfill_place_path(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx_t *rc,
+                               uint64_t left_anchor, uint64_t left_walk_fwd,
+                               uint64_t right_anchor, uint64_t right_walk_fwd,
+                               const unsigned char *seq, int seq_len, int path_cov)
+{
+    if (left_anchor == right_anchor) return 0;
+    int k = eva->k;
+    uint64_t mask = (1ULL << (k * 2)) - 1;
+    int min_cov = eva->backfill_min_cov > 0 ? eva->backfill_min_cov : 2;
+    static const char ACGT[4] = { 'A', 'C', 'G', 'T' };
+
+    // Outermost-base alternatives for each side; index 0 is the walk's own base.
+    char lbase[4], rbase[4];
+    int n_lb = 1, n_rb = 1;
+    lbase[0] = (char)seq[0];
+    rbase[0] = (char)seq[seq_len - 1];
+    uint64_t ly = encode_kmer(seq, k), ry = encode_kmer(seq + seq_len - k, k);
+    for (int b = 0; b < 4; b++) {
+        if (ACGT[b] != lbase[0]) {
+            uint64_t y = (ly & ~(3ULL << (2 * (k - 1)))) | ((uint64_t)b << (2 * (k - 1)));
+            uint64_t can = min_hash_key(y, k);
+            if (kmer_cov(can, mask, eva->hr) > 0 && kmer_cov(can, mask, eva->h) >= min_cov)
+                lbase[n_lb++] = ACGT[b];
+        }
+        if (ACGT[b] != rbase[0]) {
+            uint64_t y = (ry & ~3ULL) | (uint64_t)b;
+            uint64_t can = min_hash_key(y, k);
+            if (kmer_cov(can, mask, eva->hr) > 0 && kmer_cov(can, mask, eva->h) >= min_cov)
+                rbase[n_rb++] = ACGT[b];
+        }
+    }
+
+    uint64_t locc[REPEAT_MAX_COPIES], rocc[REPEAT_MAX_COPIES];
+    (void)left_walk_fwd;
+    (void)right_walk_fwd;
+
+    int max_diff = (eva->backfill_max_ext > 0 ? eva->backfill_max_ext : 1000) + k;
+    bf_locus_t cand[REPEAT_MAX_COPIES];
+    int nc = 0, n_primary = 0, overflow = 0;
+    unsigned char *vseq = NULL;
+    MALLOC(vseq, seq_len + 1);
+    for (int li = 0; li < n_lb && !overflow; li++) {
+        for (int ri = 0; ri < n_rb && !overflow; ri++) {
+            memcpy(vseq, seq, (size_t)seq_len);
+            vseq[seq_len] = '\0';
+            vseq[0] = (unsigned char)lbase[li];
+            vseq[seq_len - 1] = (unsigned char)rbase[ri];
+            uint64_t lw = encode_kmer(vseq, k), rw = encode_kmer(vseq + seq_len - k, k);
+            uint64_t lc = min_hash_key(lw, k), rcn = min_hash_key(rw, k);
+            if (lc == rcn) continue;
+            int nl = refpos_occurrences(ctx, lc, locc, REPEAT_MAX_COPIES);
+            int nr = refpos_occurrences(ctx, rcn, rocc, REPEAT_MAX_COPIES);
+            if (nl < 1 || nr < 1) continue;
+            if (nl > REPEAT_MAX_COPIES || nr > REPEAT_MAX_COPIES) { overflow = 1; break; }
+            for (int i = 0; i < nl && !overflow; i++) {
+                for (int j = 0; j < nr; j++) {
+                    bf_locus_t loc;
+                    if (!backfill_build_locus(ctx, k, locc[i], lw == lc, rocc[j], rw == rcn,
+                                              vseq, seq_len, max_diff, &loc)) continue;
+                    if (li > 0 || ri > 0) {
+                        int same_allele = 0;
+                        for (int c = 0; c < n_primary && !same_allele; c++)
+                            same_allele = strcmp(cand[c].ref, loc.ref) == 0 &&
+                                          strcmp(cand[c].alt, loc.alt) == 0;
+                        if (!same_allele) { bf_locus_free(&loc); continue; }
+                    }
+                    int dup = 0;
+                    for (int c = 0; c < nc && !dup; c++) dup = locus_same(&cand[c], &loc);
+                    if (dup) { bf_locus_free(&loc); continue; }
+                    if (nc == REPEAT_MAX_COPIES) { bf_locus_free(&loc); overflow = 1; break; }
+                    cand[nc++] = loc;
+                }
+            }
+            if (li == 0 && ri == 0) {
+                n_primary = nc;
+                if (n_primary == 0) { li = n_lb; break; }  // no placement at all
+            }
+        }
+    }
+    free(vseq);
+    if (overflow || nc == 0 || (nc > 1 && !eva->repeat_resolve)) {
+        for (int c = 0; c < nc; c++) bf_locus_free(&cand[c]);
+        return 0;
+    }
+    if (nc == 1) {
+        int ok = 0;
+        int alt_cov = walk_alt_cov(eva, seq, seq_len);
+        int ref_sup = locus_ref_unique_support(eva, ctx, &cand[0]);
+        if (ref_sup >= 2 && ref_sup >= BACKFILL_REF_SUPPORT_FRAC * alt_cov) {
+            // Both alleles are in the reads at a single-copy locus: a sequence
+            // duplicated in the sample but not in the reference, or a mixed
+            // sample. Applying it would only swap one allele for the other
+            // (and swap it back in the next iteration), so report it unapplied.
+            char info[160];
+            snprintf(info, sizeof(info), "KMER_COV=%d;VARTYPE=%s;SOURCE=BACKFILL;REF_COV=%d",
+                     path_cov, cand[0].var_type, ref_sup);
+            if (write_vcf_record(eva, ctx->contig_names[cand[0].cidx], cand[0].vcf_pos,
+                                 cand[0].ref, cand[0].r_len, cand[0].alt, cand[0].a_len,
+                                 cand[0].var_type, "RefSupported", info, 0))
+                eva->n_backfill_refsupported++;
+        } else {
+            ok = write_backfill_locus(eva, ctx, &cand[0], path_cov);
+        }
+        bf_locus_free(&cand[0]);
+        return ok;
+    }
+    repeat_register_event(eva, ctx, rc, cand, nc, seq, seq_len, path_cov);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Tandem arrays: maximal p-periodic stretches (p <= TR_MAX_PERIOD) at least
+// k + p long, i.e. arrays whose internal k-mers repeat. Smaller periods claim
+// a stretch first, so an array is reported once with its primitive period.
+// ---------------------------------------------------------------------------
+static int unique_kmer_at(ref_pos_ctx_t *ctx, int cidx, int64_t pos, int k,
+                          uint64_t *can, int *fwd_is_can)
+{
+    uint64_t occ;
+    if (!contig_kmer_at(ctx, cidx, pos, k, can, fwd_is_can)) return 0;
+    return refpos_occurrences(ctx, *can, &occ, 1) == 1;
+}
+
+static void tr_consider(ref_pos_ctx_t *ctx, repeat_ctx_t *rc, int k, int cidx,
+                        int start, int alen, int period, unsigned char *claimed)
+{
+    for (int j = start; j < start + alen; j++) if (claimed[j]) return;
+    memset(claimed + start, 1, (size_t)alen);
+
+    uint64_t lcan = 0, rcan = 0;
+    int lfwd = 0, rfwd = 0, lf = -1, rf = -1;
+    for (int d = 0; d <= TR_FLANK_SEARCH; d++) {
+        int ls = start - k - d;
+        if (ls < 0) break;
+        if (unique_kmer_at(ctx, cidx, ls, k, &lcan, &lfwd)) { lf = ls; break; }
+    }
+    int n = (int)ctx->contig_lens[cidx];
+    for (int d = 0; d <= TR_FLANK_SEARCH; d++) {
+        int rs = start + alen + d;
+        if (rs + k > n) break;
+        if (unique_kmer_at(ctx, cidx, rs, k, &rcan, &rfwd)) { rf = rs; break; }
+    }
+    if (lf < 0 || rf < 0) return;
+    uint32_t a = (uint32_t)(lf + k), b = (uint32_t)rf;
+    if (b < a || b - a > TR_MAX_SEGMENT || a < 1) return;
+
+    if (rc->n_trs == rc->cap_trs) {
+        rc->cap_trs = rc->cap_trs ? rc->cap_trs * 2 : 64;
+        REALLOC(rc->trs, rc->cap_trs);
+    }
+    tr_locus_t *t = &rc->trs[rc->n_trs++];
+    memset(t, 0, sizeof(*t));
+    t->cidx = cidx;
+    t->a = a;
+    t->b = b;
+    t->period = period;
+    t->lf_can = lcan;
+    t->rf_can = rcan;
+    t->lf_fwd_is_can = lfwd;
+    t->rf_fwd_is_can = rfwd;
+    memcpy(t->lf_seq, ctx->contig_seqs[cidx] + lf, (size_t)k);
+    t->lf_seq[k] = '\0';
+    memcpy(t->rf_seq, ctx->contig_seqs[cidx] + rf, (size_t)k);
+    t->rf_seq[k] = '\0';
+}
+
+static void tr_detect_loci(ref_pos_ctx_t *ctx, repeat_ctx_t *rc, int k)
+{
+    for (int cidx = 0; cidx < ctx->n_contigs; cidx++) {
+        const unsigned char *s = ctx->contig_seqs[cidx];
+        int n = (int)ctx->contig_lens[cidx];
+        if (n < 2 * k) continue;
+        unsigned char *claimed = NULL;
+        CALLOC(claimed, n);
+        for (int p = 1; p <= TR_MAX_PERIOD && p < n; p++) {
+            int run = 0;
+            for (int i = 0; i <= n - p; i++) {
+                int eq = (i < n - p) && s[i] == s[i + p] && seq_nt4_table[s[i]] < 4;
+                if (eq) { run++; continue; }
+                if (run >= k) tr_consider(ctx, rc, k, cidx, i - run, run + p, p, claimed);
+                run = 0;
+            }
+        }
+        free(claimed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// K-mer tag index: canonical k-mer -> chain of (kind, id) tags, with a bloom
+// bitmap so that the read pass rejects almost every k-mer with one probe.
+// ---------------------------------------------------------------------------
+typedef struct { int32_t id; int32_t next; uint8_t kind; uint8_t fwd_is_can; } kmer_tag_t;
+
+typedef struct {
+    u64map_t *head;
+    kmer_tag_t *tags;
+    int n_tags, cap_tags;
+    uint64_t *bloom;
+} tag_index_t;
+
+static inline uint64_t tag_bloom_slot(uint64_t can)
+{
+    return (can * 0x9E3779B97F4A7C15ULL) >> (64 - TAG_BLOOM_BITS);
+}
+
+static void tag_index_init(tag_index_t *ti)
+{
+    memset(ti, 0, sizeof(*ti));
+    ti->head = u64map_init();
+    CALLOC(ti->bloom, (1ULL << TAG_BLOOM_BITS) / 64);
+}
+
+static void tag_index_free(tag_index_t *ti)
+{
+    if (ti->head) u64map_destroy(ti->head);
+    free(ti->tags);
+    free(ti->bloom);
+    memset(ti, 0, sizeof(*ti));
+}
+
+static void tag_index_add(tag_index_t *ti, uint64_t can, int kind, int id, int fwd_is_can)
+{
+    int absent;
+    khint_t it = u64map_put(ti->head, can, &absent);
+    int32_t head = absent ? -1 : (int32_t)kh_val(ti->head, it);
+    for (int32_t t = head; t >= 0; t = ti->tags[t].next) {
+        if (ti->tags[t].kind == kind && ti->tags[t].id == id) return;
+    }
+    if (ti->n_tags == ti->cap_tags) {
+        ti->cap_tags = ti->cap_tags ? ti->cap_tags * 2 : 1024;
+        REALLOC(ti->tags, ti->cap_tags);
+    }
+    kmer_tag_t *tg = &ti->tags[ti->n_tags];
+    tg->id = id;
+    tg->next = head;
+    tg->kind = (uint8_t)kind;
+    tg->fwd_is_can = (uint8_t)(fwd_is_can ? 1 : 0);
+    kh_val(ti->head, it) = (uint64_t)ti->n_tags;
+    ti->n_tags++;
+    uint64_t slot = tag_bloom_slot(can);
+    ti->bloom[slot >> 6] |= 1ULL << (slot & 63);
+}
+
+static inline int32_t tag_index_get(const tag_index_t *ti, uint64_t can)
+{
+    uint64_t slot = tag_bloom_slot(can);
+    if (!((ti->bloom[slot >> 6] >> (slot & 63)) & 1ULL)) return -1;
+    khint_t it = u64map_get(ti->head, can);
+    if (it == kh_end(ti->head)) return -1;
+    return (int32_t)kh_val(ti->head, it);
+}
+
+static void repeat_build_tags(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx_t *rc,
+                              tag_index_t *ti)
+{
+    int k = eva->k;
+    int W = eva->repeat_window > 0 ? eva->repeat_window : 1000;
+    tag_index_init(ti);
+    for (int i = 0; i < rc->n_ev_kmers; i++)
+        tag_index_add(ti, rc->ev_kmers[i], TAG_ALT, rc->ev_kmer_event[i], 0);
+    for (int L = 0; L < rc->n_loci; L++) {
+        const bf_locus_t *loc = &rc->loci[L];
+        int64_t clen = ctx->contig_lens[loc->cidx];
+        // Ref-allele k-mers: strictly between the two anchors (0-based starts
+        // L_pos .. R_pos-2 correspond to 1-based L_pos+1 .. R_pos-1).
+        int n_ref = 0;
+        for (int64_t p = loc->L_pos; p <= (int64_t)loc->R_pos - 2 && n_ref < REPEAT_MAX_ALLELE_KMERS; p++) {
+            uint64_t can;
+            if (!contig_kmer_at(ctx, loc->cidx, p, k, &can, NULL)) continue;
+            tag_index_add(ti, can, TAG_REF, loc->event, 0);
+            n_ref++;
+        }
+        // Copy-specific markers: reference-unique k-mers near the locus.
+        int64_t lo = (int64_t)loc->L_pos - 1 - W;
+        int64_t hi = (int64_t)loc->R_pos - 1 + W;
+        if (lo < 0) lo = 0;
+        if (hi > clen - k) hi = clen - k;
+        for (int64_t p = lo; p <= hi; p++) {
+            if (p >= (int64_t)loc->L_pos - 1 && p <= (int64_t)loc->R_pos - 1) continue;
+            uint64_t can;
+            if (!unique_kmer_at(ctx, loc->cidx, p, k, &can, NULL)) continue;
+            tag_index_add(ti, can, TAG_MARKER, L, 0);
+        }
+    }
+    for (int t = 0; t < rc->n_trs; t++) {
+        tag_index_add(ti, rc->trs[t].lf_can, TAG_TR_LEFT, t, rc->trs[t].lf_fwd_is_can);
+        tag_index_add(ti, rc->trs[t].rf_can, TAG_TR_RIGHT, t, rc->trs[t].rf_fwd_is_can);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read pass
+// ---------------------------------------------------------------------------
+typedef struct {
+    uint8_t kind, mate, read_is_can, fwd_is_can;
+    int32_t id, off;
+} frag_hit_t;
+
+typedef struct {
+    frag_hit_t *h; int n, cap;
+    int32_t *seen; int n_seen, cap_seen;
+} frag_buf_t;
+
+static void frag_seen_reset(frag_buf_t *fb) { fb->n_seen = 0; }
+
+static int frag_seen_add(frag_buf_t *fb, int32_t v)
+{
+    for (int i = 0; i < fb->n_seen; i++) if (fb->seen[i] == v) return 0;
+    if (fb->n_seen == fb->cap_seen) {
+        fb->cap_seen = fb->cap_seen ? fb->cap_seen * 2 : 32;
+        REALLOC(fb->seen, fb->cap_seen);
+    }
+    fb->seen[fb->n_seen++] = v;
+    return 1;
+}
+
+static void collect_read_hits(const tag_index_t *ti, int k, const char *seq, int len,
+                              int mate, frag_buf_t *fb)
+{
+    uint64_t x0 = 0, x1 = 0, mask = (1ULL << (k * 2)) - 1, shift = (uint64_t)(k - 1) * 2;
+    int l = 0;
+    for (int i = 0; i < len; i++) {
+        int c = seq_nt4_table[(uint8_t)seq[i]];
+        if (c >= 4) { l = 0; x0 = x1 = 0; continue; }
+        x0 = (x0 << 2 | (uint64_t)c) & mask;
+        x1 = x1 >> 2 | (uint64_t)(3 - c) << shift;
+        if (++l < k) continue;
+        uint64_t can = x0 < x1 ? x0 : x1;
+        int32_t t = tag_index_get(ti, can);
+        for (; t >= 0; t = ti->tags[t].next) {
+            if (fb->n == fb->cap) {
+                fb->cap = fb->cap ? fb->cap * 2 : 64;
+                REALLOC(fb->h, fb->cap);
+            }
+            frag_hit_t *hh = &fb->h[fb->n++];
+            hh->kind = ti->tags[t].kind;
+            hh->mate = (uint8_t)mate;
+            hh->read_is_can = (uint8_t)(x0 == can);
+            hh->fwd_is_can = ti->tags[t].fwd_is_can;
+            hh->id = ti->tags[t].id;
+            hh->off = i - k + 1;
+        }
+    }
+}
+
+static void tr_add_allele(tr_locus_t *t, const char *read, int from, int to, int reverse)
+{
+    if (t->n_alleles >= TR_MAX_ALLELES) return;
+    int n = to - from;
+    if (n < 0 || n > 4 * TR_MAX_SEGMENT) return;
+    unsigned char *s = malloc((size_t)n + 1);
+    if (s == NULL) return;
+    for (int i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)read[from + i];
+        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
+        s[i] = c;
+    }
+    s[n] = '\0';
+    if (reverse) acgt_revcomp_inplace(s, n);
+    if (t->n_alleles == t->cap_alleles) {
+        t->cap_alleles = t->cap_alleles ? t->cap_alleles * 2 : 8;
+        REALLOC(t->alleles, t->cap_alleles);
+    }
+    t->alleles[t->n_alleles++] = (char *)s;
+}
+
+// Recover the sample sequence between the two flanks of tandem locus t from
+// one read. Exact when both flank k-mers are in the read; otherwise one full
+// flank k-mer plus a unique TR_PARTIAL_FLANK-base match of the other flank
+// is accepted, which extends the longest genotypable array by k - 12 bp.
+// Returns 1 if an allele was recorded.
+static int tr_extract_from_read(tr_locus_t *t, int k, const char *read, int len,
+                                const frag_hit_t *hl, const frag_hit_t *hr)
+{
+    int l_fwd = hl ? (hl->read_is_can == hl->fwd_is_can) : -1;
+    int r_fwd = hr ? (hr->read_is_can == hr->fwd_is_can) : -1;
+    if (hl && hr && l_fwd != r_fwd) return 0;
+    int fwd = hl ? l_fwd : r_fwd;
+
+    // Reference-oriented, upper-case copy of the read.
+    unsigned char *R = malloc((size_t)len + 1);
+    if (R == NULL) return 0;
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)read[i];
+        R[i] = (c >= 'a' && c <= 'z') ? (unsigned char)(c - 32) : c;
+    }
+    R[len] = '\0';
+    if (!fwd) acgt_revcomp_inplace(R, len);
+    int lo = hl ? (fwd ? hl->off : len - hl->off - k) : -1; // left flank start in R
+    int ro = hr ? (fwd ? hr->off : len - hr->off - k) : -1; // right flank start in R
+
+    int from = -1, to = -1;
+    const int M = TR_PARTIAL_FLANK;
+    if (hl && hr) {
+        if (ro >= lo + k) { from = lo + k; to = ro; }
+    } else if (hl) {
+        int e = lo + k, found = -1, n_found = 0;
+        for (int l = 0; e + l + M <= len; l++) {
+            if (memcmp(R + e + l, t->rf_seq, (size_t)M) == 0) { found = l; n_found++; }
+        }
+        if (n_found == 1) { from = e; to = e + found; }
+    } else {
+        int s0 = ro, found = -1, n_found = 0;
+        for (int l = 0; s0 - l - M >= 0; l++) {
+            if (memcmp(R + s0 - l - M, t->lf_seq + k - M, (size_t)M) == 0) { found = l; n_found++; }
+        }
+        if (n_found == 1) { from = s0 - found; to = s0; }
+    }
+    int ok = 0;
+    if (from >= 0 && to >= from) {
+        tr_add_allele(t, (const char *)R, from, to, 0);
+        ok = 1;
+    }
+    free(R);
+    return ok;
+}
+
+// Interpret the hits of one fragment (a read, or both mates of a pair).
+// Returns 1 if the fragment linked an allele to a candidate repeat copy.
+static int process_fragment(repeat_ctx_t *rc, frag_buf_t *fb, int k,
+                            const char *seqs[2], const int lens[2])
+{
+    int linked = 0;
+    int32_t alt_ev[16], ref_ev[16];
+    int n_alt = 0, n_ref = 0, any_marker = 0, any_tr = 0;
+    for (int i = 0; i < fb->n; i++) {
+        const frag_hit_t *h = &fb->h[i];
+        if (h->kind == TAG_ALT || h->kind == TAG_REF) {
+            int32_t *arr = h->kind == TAG_ALT ? alt_ev : ref_ev;
+            int *cnt = h->kind == TAG_ALT ? &n_alt : &n_ref;
+            int dup = 0;
+            for (int j = 0; j < *cnt; j++) if (arr[j] == h->id) { dup = 1; break; }
+            if (!dup && *cnt < 16) arr[(*cnt)++] = h->id;
+        } else if (h->kind == TAG_MARKER) {
+            any_marker = 1;
+        } else {
+            any_tr = 1;
+        }
+    }
+
+    if ((n_alt > 0 || n_ref > 0) && any_marker) {
+        frag_seen_reset(fb);
+        for (int i = 0; i < fb->n; i++) {
+            const frag_hit_t *h = &fb->h[i];
+            if (h->kind != TAG_MARKER || !frag_seen_add(fb, h->id)) continue;
+            bf_locus_t *loc = &rc->loci[h->id];
+            int a = 0, r = 0;
+            for (int j = 0; j < n_alt; j++) if (alt_ev[j] == loc->event) a = 1;
+            for (int j = 0; j < n_ref; j++) if (ref_ev[j] == loc->event) r = 1;
+            if (a && !r) { loc->link_alt++; linked = 1; }
+            else if (r && !a) { loc->link_ref++; linked = 1; }
+        }
+    }
+
+    if (any_tr) {
+        frag_seen_reset(fb);
+        for (int i = 0; i < fb->n; i++) {
+            const frag_hit_t *h0 = &fb->h[i];
+            if (h0->kind != TAG_TR_LEFT && h0->kind != TAG_TR_RIGHT) continue;
+            if (!frag_seen_add(fb, h0->id)) continue;   // one allele per fragment
+            for (int mate = 0; mate < 2; mate++) {
+                if (seqs[mate] == NULL) continue;
+                const frag_hit_t *hl = NULL, *hr = NULL;
+                for (int j = 0; j < fb->n; j++) {
+                    const frag_hit_t *h = &fb->h[j];
+                    if (h->id != h0->id || h->mate != mate) continue;
+                    if (h->kind == TAG_TR_LEFT && hl == NULL) hl = h;
+                    if (h->kind == TAG_TR_RIGHT && hr == NULL) hr = h;
+                }
+                if (hl == NULL && hr == NULL) continue;
+                if (tr_extract_from_read(&rc->trs[h0->id], k, seqs[mate], lens[mate], hl, hr))
+                    break;
+            }
+        }
+    }
+    return linked;
+}
+
+static int same_fragment_name(const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b);
+    if (la >= 2 && a[la - 2] == '/' && (a[la - 1] == '1' || a[la - 1] == '2')) la -= 2;
+    if (lb >= 2 && b[lb - 2] == '/' && (b[lb - 1] == '1' || b[lb - 1] == '2')) lb -= 2;
+    return la == lb && memcmp(a, b, la) == 0;
+}
+
+// One pass over the NGS files. With an even number of files, files are
+// read two at a time and records whose names match are treated as mates
+// of one fragment; everything else is processed read by read.
+static long repeat_scan_reads(evaluation_t *eva, repeat_ctx_t *rc, const tag_index_t *ti,
+                              long *n_pairs_out)
+{
+    int k = eva->k;
+    long linked = 0, n_pairs = 0;
+    int nf = eva->n_ngs_files;
+    int paired = (nf >= 2 && nf % 2 == 0);
+    frag_buf_t fb;
+    memset(&fb, 0, sizeof(fb));
+    for (int fi = 0; fi < nf; fi += paired ? 2 : 1) {
+        gzFile f1 = gzopen(eva->ngs_files[fi], "r");
+        gzFile f2 = paired ? gzopen(eva->ngs_files[fi + 1], "r") : NULL;
+        if (f1 == NULL || (paired && f2 == NULL)) {
+            fprintf(stderr, "Warning: repeat resolution could not reopen NGS file(s); skipping\n");
+            if (f1) gzclose(f1);
+            if (f2) gzclose(f2);
+            continue;
+        }
+        kseq_t *s1 = kseq_init(f1);
+        kseq_t *s2 = f2 ? kseq_init(f2) : NULL;
+        for (;;) {
+            int r1 = kseq_read(s1);
+            int r2 = s2 ? kseq_read(s2) : -1;
+            if (r1 < 0 && r2 < 0) break;
+            if (r1 >= 0 && r2 >= 0 && same_fragment_name(s1->name.s, s2->name.s)) {
+                const char *seqs[2] = { s1->seq.s, s2->seq.s };
+                int lens[2] = { (int)s1->seq.l, (int)s2->seq.l };
+                fb.n = 0;
+                collect_read_hits(ti, k, seqs[0], lens[0], 0, &fb);
+                collect_read_hits(ti, k, seqs[1], lens[1], 1, &fb);
+                if (fb.n) linked += process_fragment(rc, &fb, k, seqs, lens);
+                n_pairs++;
+                continue;
+            }
+            kseq_t *each[2] = { r1 >= 0 ? s1 : NULL, r2 >= 0 ? s2 : NULL };
+            for (int m = 0; m < 2; m++) {
+                if (each[m] == NULL) continue;
+                const char *seqs[2] = { each[m]->seq.s, NULL };
+                int lens[2] = { (int)each[m]->seq.l, 0 };
+                fb.n = 0;
+                collect_read_hits(ti, k, seqs[0], lens[0], 0, &fb);
+                if (fb.n) linked += process_fragment(rc, &fb, k, seqs, lens);
+            }
+        }
+        kseq_destroy(s1);
+        gzclose(f1);
+        if (s2) { kseq_destroy(s2); gzclose(f2); }
+    }
+    free(fb.h);
+    free(fb.seen);
+    if (n_pairs_out) *n_pairs_out = n_pairs;
+    return linked;
+}
+
+// ---------------------------------------------------------------------------
+// Decisions
+// ---------------------------------------------------------------------------
+enum { LOC_NONE = 0, LOC_PASS = 1, LOC_FLAG = 2 };
+
+static void repeat_decide_events(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx_t *rc,
+                                 FILE *rep_fp)
+{
+    for (int ev = 0; ev < rc->n_events; ev++) {
+        rep_event_t *e = &rc->events[ev];
+        int n = e->n_loci, m = e->alt_copies;
+        int state[REPEAT_MAX_COPIES], action[REPEAT_MAX_COPIES];
+        const char *why[REPEAT_MAX_COPIES];
+        // state: 1 = linked to alt, -1 = linked to ref, 0 = no linkage,
+        // 2 = mixed (both alleles linked to this copy: the sample likely has
+        // an extra copy of this sequence, so the copy is never inferred).
+        int C = 0, U = 0, X = 0;
+        for (int i = 0; i < n; i++) {
+            const bf_locus_t *loc = &rc->loci[e->first_locus + i];
+            int tot = loc->link_alt + loc->link_ref;
+            state[i] = 0;
+            if (loc->link_alt >= REPEAT_MIN_LINK && loc->link_alt >= REPEAT_LINK_FRAC * tot) state[i] = 1;
+            else if (loc->link_ref >= REPEAT_MIN_LINK && loc->link_ref >= REPEAT_LINK_FRAC * tot) state[i] = -1;
+            else if (loc->link_alt >= REPEAT_MIN_LINK && loc->link_ref >= REPEAT_MIN_LINK) state[i] = 2;
+            if (state[i] == 1) C++;
+            else if (state[i] == 0) U++;
+            else if (state[i] == 2) X++;
+            action[i] = LOC_NONE;
+            why[i] = state[i] == -1 ? "LINKED_REF" : "NONE";
+        }
+        for (int i = 0; i < n; i++) {
+            if (state[i] == 1) { action[i] = LOC_PASS; why[i] = "LINKED"; }
+        }
+        // Unlinked copies: the coverage-based copy count decides only when it
+        // is trustworthy; otherwise the copies are flagged, never guessed.
+        int need = m - C;
+        int sure = e->copies_certain;
+        for (int i = 0; i < n; i++) {
+            if (state[i] == 2) { action[i] = LOC_FLAG; why[i] = "MIXED"; continue; }
+            if (state[i] != 0) continue;
+            if (sure && X == 0 && C == 0 && m == n && U == n) { action[i] = LOC_PASS; why[i] = "ALL_COPIES"; }
+            else if (sure && X == 0 && need > 0 && U == need) { action[i] = LOC_PASS; why[i] = "ELIMINATION"; }
+            else if (sure && need <= 0)                       { why[i] = "UNLINKED"; }
+            else                                              { action[i] = LOC_FLAG; why[i] = "AMBIGUOUS"; }
+        }
+        for (int i = 0; i < n; i++) {
+            const bf_locus_t *loc = &rc->loci[e->first_locus + i];
+            const char *chrom = ctx->contig_names[loc->cidx];
+            int written = 0;
+            if (action[i] != LOC_NONE) {
+                char info[320];
+                snprintf(info, sizeof(info),
+                         "KMER_COV=%d;VARTYPE=%s;SOURCE=REPEAT;REP_COPIES=%d;ALT_COPIES=%d;"
+                         "LINK_ALT=%d;LINK_REF=%d;RESOLVE=%s",
+                         e->path_cov, loc->var_type, n, m, loc->link_alt, loc->link_ref, why[i]);
+                written = write_vcf_record(eva, chrom, loc->vcf_pos, loc->ref, loc->r_len,
+                                           loc->alt, loc->a_len, loc->var_type,
+                                           action[i] == LOC_PASS ? "PASS" : "RepeatAmbiguous",
+                                           info, action[i] == LOC_PASS);
+                if (written && action[i] == LOC_PASS) eva->n_rep_pass++;
+                if (written && action[i] == LOC_FLAG) eva->n_rep_flagged++;
+            }
+            if (rep_fp) {
+                fprintf(rep_fp, "REPEAT\t%d\t%s\t%u\t%s\t%s\t"
+                        "copies=%d;alt_copies=%d;alt_cov=%d;ref_cov=%d;link_alt=%d;link_ref=%d\t%s%s\n",
+                        ev, chrom, loc->vcf_pos, loc->ref, loc->alt,
+                        n, m, e->alt_cov, e->ref_cov, loc->link_alt, loc->link_ref, why[i],
+                        (action[i] != LOC_NONE && !written) ? "(overlap)" : "");
+            }
+        }
+    }
+}
+
+// Consensus allele of a tandem locus. Spanning reads are grouped by the length
+// of the segment they report (a length change is what a tandem variant is,
+// and substitution errors do not alter it); the most common length must hold
+// at least TR_MIN_SUPPORT reads and TR_MIN_FRAC of all spanning reads. The
+// allele is the per-position majority of the reads with that length.
+// Returns a malloc'ed string, or NULL when there is no confident allele.
+static char *tr_consensus(const tr_locus_t *t, int *support)
+{
+    int n = t->n_alleles, best_len = -1, best_cnt = 0;
+    for (int i = 0; i < n; i++) {
+        int li = (int)strlen(t->alleles[i]), c = 0;
+        for (int j = 0; j < n; j++) if ((int)strlen(t->alleles[j]) == li) c++;
+        if (c > best_cnt || (c == best_cnt && li < best_len)) { best_cnt = c; best_len = li; }
+    }
+    *support = best_cnt;
+    if (best_cnt < TR_MIN_SUPPORT || best_cnt < TR_MIN_FRAC * n) return NULL;
+    char *cons = NULL;
+    MALLOC(cons, best_len + 1);
+    for (int p = 0; p < best_len; p++) {
+        int cnt[4] = { 0, 0, 0, 0 };
+        for (int i = 0; i < n; i++) {
+            if ((int)strlen(t->alleles[i]) != best_len) continue;
+            int c = seq_nt4_table[(uint8_t)t->alleles[i][p]];
+            if (c < 4) cnt[c]++;
+        }
+        int b = 0;
+        for (int c = 1; c < 4; c++) if (cnt[c] > cnt[b]) b = c;
+        if (cnt[b] * 2 <= best_cnt) { free(cons); return NULL; }  // no clear majority
+        cons[p] = (char)nt4_seq_table[b];
+    }
+    cons[best_len] = '\0';
+    return cons;
+}
+
+static void tr_decide(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx_t *rc, FILE *rep_fp)
+{
+    for (int ti = 0; ti < rc->n_trs; ti++) {
+        tr_locus_t *t = &rc->trs[ti];
+        if (t->n_alleles < TR_MIN_SUPPORT) continue;
+        int best_cnt = 0;
+        char *mode = tr_consensus(t, &best_cnt);
+        if (mode == NULL) continue;
+        const unsigned char *s = ctx->contig_seqs[t->cidx];
+        int seg_len = (int)(t->b - t->a);
+        int mode_len = (int)strlen(mode);
+        if (mode_len == seg_len && memcmp(mode, s + t->a, (size_t)seg_len) == 0) { free(mode); continue; }
+
+        // REF = s[a-1 .. b), ALT = s[a-1] + mode; then trim to minimal form.
+        int r_len = seg_len + 1, a_len = mode_len + 1;
+        char *REF = NULL, *ALT = NULL;
+        MALLOC(REF, r_len + 1);
+        MALLOC(ALT, a_len + 1);
+        memcpy(REF, s + t->a - 1, (size_t)r_len);
+        REF[r_len] = '\0';
+        ALT[0] = (char)s[t->a - 1];
+        memcpy(ALT + 1, mode, (size_t)mode_len);
+        ALT[a_len] = '\0';
+        int head = 0;
+        while (r_len > 1 && a_len > 1 && REF[head + r_len - 1] == ALT[head + a_len - 1]) { r_len--; a_len--; }
+        while (r_len > 1 && a_len > 1 && REF[head] == ALT[head]) { r_len--; a_len--; head++; }
+        const char *var_type = a_len > r_len ? "INS" : (a_len < r_len ? "DEL" : "SUB");
+        uint32_t pos = t->a + (uint32_t)head;   // 1-based: s[a-1] is position a
+        char info[200];
+        snprintf(info, sizeof(info), "VARTYPE=%s;SOURCE=TANDEM;PERIOD=%d;SPAN_READS=%d;SPAN_SUPPORT=%d",
+                 var_type, t->period, t->n_alleles, best_cnt);
+        const char *chrom = ctx->contig_names[t->cidx];
+        int written = write_vcf_record(eva, chrom, pos, REF + head, r_len, ALT + head, a_len,
+                                       var_type, "PASS", info, 1);
+        if (written) eva->n_tr_calls++;
+        if (rep_fp) {
+            fprintf(rep_fp, "TANDEM\t%d\t%s\t%u\t%.*s\t%.*s\tperiod=%d;ref_len=%d;sample_len=%d;"
+                    "span_reads=%d;support=%d\t%s\n",
+                    ti, chrom, pos, r_len, REF + head, a_len, ALT + head, t->period,
+                    seg_len, mode_len, t->n_alleles, best_cnt, written ? "CALLED" : "OVERLAP");
+        }
+        free(REF);
+        free(ALT);
+        free(mode);
+    }
+}
+
+static void repeat_resolution_run(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx_t *rc)
+{
+    tr_detect_loci(ctx, rc, eva->k);
+    eva->n_tr_loci = rc->n_trs;
+    long linked = 0, n_pairs = 0;
+    if ((rc->n_events > 0 || rc->n_trs > 0) && eva->ngs_files != NULL && eva->n_ngs_files > 0) {
+        tag_index_t ti;
+        repeat_build_tags(eva, ctx, rc, &ti);
+        linked = repeat_scan_reads(eva, rc, &ti, &n_pairs);
+        tag_index_free(&ti);
+    }
+
+    FILE *rep_fp = NULL;
+    if (eva->output_base != NULL) {
+        char fn[512];
+        snprintf(fn, sizeof(fn), "%s.iter%d.repeats.tsv", eva->output_base, eva->iteration);
+        rep_fp = fopen(fn, "w");
+        if (rep_fp) fprintf(rep_fp, "#KIND\tID\tCHROM\tPOS\tREF\tALT\tEVIDENCE\tDECISION\n");
+    }
+    repeat_decide_events(eva, ctx, rc, rep_fp);
+    tr_decide(eva, ctx, rc, rep_fp);
+    if (rep_fp) fclose(rep_fp);
+
+    fprintf(stderr,
+            "Repeat resolution (iter %d): repeat-events=%d, pass=%d, ambiguous=%d, "
+            "tandem-arrays=%d, tandem-calls=%d, linking-fragments=%ld, read-pairs=%ld\n",
+            eva->iteration, eva->n_rep_events, eva->n_rep_pass, eva->n_rep_flagged,
+            eva->n_tr_loci, eva->n_tr_calls, linked, n_pairs);
 }
 
 // ===================================================================
@@ -1862,9 +3357,11 @@ static int emit_backfill_vcf(evaluation_t *eva, ref_pos_ctx_t *ctx,
 // considered anchored, because such a k-mer has already been shown to fail
 // the anchoring test. Paths that reach an anchor on both sides are reported
 // as novel sequences, and every k-mer along the accepted path is added to
-// used_kmers. Paths that fail to anchor on at least one side mark ONLY the
-// starting k-mer as contamination; intermediate k-mers on the failed walk
-// are left untouched so they can still be analyzed on their own merit.
+// used_kmers. When a walk fails, the starting k-mer and every k-mer that the
+// failed search proves unable to anchor (all visited k-mers of an exhaustive
+// search, or those within max_len/2 steps of a truncated one) are added to
+// contam_kmers; they are skipped as start points and listed in
+// contamination.tsv with reason SHARED_FAIL. They never act as anchors.
 // ===================================================================
 
 typedef struct {
@@ -1873,14 +3370,6 @@ typedef struct {
     int depth;
     int terminal;
 } backfill_path_state_t;
-
-static int backfill_state_seen(backfill_path_state_t *states, int n, uint64_t kmer)
-{
-    for (int i = 0; i < n; i++) {
-        if (states[i].kmer == kmer) return 1;
-    }
-    return 0;
-}
 
 static void backfill_copy_path(backfill_path_state_t *states, int idx,
                                uint64_t *path_out, int *path_len_out)
@@ -1893,21 +3382,51 @@ static void backfill_copy_path(backfill_path_state_t *states, int idx,
     }
 }
 
+// Open-addressing set of the k-mers already queued by one walk (state index
+// + 1 per slot, 0 = empty). Sized for Max_Path_Num states at load <= 1/4;
+// slots are cleared from the state list when the walk ends.
+#define BF_SEEN_BITS 12
+static int32_t bf_seen_slots[1 << BF_SEEN_BITS];
+
+static inline uint32_t bf_seen_slot(uint64_t kmer)
+{
+    return (uint32_t)((kmer * 0x9E3779B97F4A7C15ULL) >> (64 - BF_SEEN_BITS));
+}
+
+static inline int bf_seen_find(const backfill_path_state_t *states, uint64_t kmer, uint32_t *slot)
+{
+    uint32_t i = bf_seen_slot(kmer), m = (1u << BF_SEEN_BITS) - 1;
+    while (bf_seen_slots[i] != 0) {
+        if (states[bf_seen_slots[i] - 1].kmer == kmer) { *slot = i; return 1; }
+        i = (i + 1) & m;
+    }
+    *slot = i;
+    return 0;
+}
+
 // Bounded multi-path search on the NGS De Bruijn graph.
 //   direction = +1 : extend forward  (append base to 3' end of y)
 //   direction = -1 : extend backward (prepend base to 5' end of y)
 // Returns 1 when a reference k-mer anchor is reached (anchor_out set to
 // the canonical form of that anchor), 0 when max_len is hit without
 // anchor, -1 when a dead-end is reached.
-static int backfill_extend(evaluation_t *eva, uint64_t start_fwd, int direction,
-                           int min_cov, int max_len,
-                           uint64_t *path_out, int *path_len_out,
-                           uint64_t *anchor_out)
+//
+// On failure, when dead_out is given, the canonical k-mers that provably
+// cannot anchor in this direction are written to it (at most max_dead):
+// every visited k-mer when the search was exhaustive (its reachable set is a
+// subset of the one just searched), otherwise those within max_len/2 steps,
+// which had at least half of a full search budget explored for them.
+static int backfill_extend_ex(evaluation_t *eva, uint64_t start_fwd, int direction,
+                              int min_cov, int max_len,
+                              uint64_t *path_out, int *path_len_out,
+                              uint64_t *anchor_out,
+                              uint64_t *dead_out, int *n_dead_out, int max_dead)
 {
     int k = eva->k;
     uint64_t mask = (1ULL << (k * 2)) - 1;
     uint64_t shift = (uint64_t)(k - 1) * 2;
     backfill_path_state_t states[Max_Path_Num];
+    uint32_t state_slot[Max_Path_Num];  // seen-set slot of each state, for cleanup
     int head = 0;
     int n_states = 1;
     int saw_edge = 0;
@@ -1915,12 +3434,18 @@ static int backfill_extend(evaluation_t *eva, uint64_t start_fwd, int direction,
     int fallback_idx = -1;
     uint64_t fallback_anchor = 0;
     int prefer_canonical_anchor = (start_fwd == min_hash_key(start_fwd, k));
+    int result = 0;
+    uint32_t slot;
 
     *path_len_out = 0;
+    if (n_dead_out) *n_dead_out = 0;
     states[0].kmer = start_fwd;
     states[0].parent = -1;
     states[0].depth = 0;
     states[0].terminal = 0;
+    bf_seen_find(states, start_fwd, &slot);
+    bf_seen_slots[slot] = 1;
+    state_slot[0] = slot;
 
     while (head < n_states) {
         backfill_path_state_t *cur = &states[head];
@@ -1945,7 +3470,7 @@ static int backfill_extend(evaluation_t *eva, uint64_t start_fwd, int direction,
             int cov = kmer_cov(can, mask, eva->h);
             if (cov < min_cov) continue;
             saw_edge = 1;
-            if (backfill_state_seen(states, n_states, nxt)) continue;
+            if (bf_seen_find(states, nxt, &slot)) continue;
             if (n_states >= Max_Path_Num) {
                 truncated = 1;
                 continue;
@@ -1956,6 +3481,8 @@ static int backfill_extend(evaluation_t *eva, uint64_t start_fwd, int direction,
             states[next_idx].parent = head;
             states[next_idx].depth = cur->depth + 1;
             states[next_idx].terminal = 0;
+            bf_seen_slots[slot] = next_idx + 1;
+            state_slot[next_idx] = slot;
 
             int is_anchor = 0;
 
@@ -1967,7 +3494,8 @@ static int backfill_extend(evaluation_t *eva, uint64_t start_fwd, int direction,
             if (u64set_contains(eva->used_kmers, can)) {
                 *anchor_out = can;
                 backfill_copy_path(states, next_idx, path_out, path_len_out);
-                return 1;
+                result = 1;
+                goto done;
             }
 
             int rcov = kmer_cov(can, mask, eva->hr);
@@ -1979,7 +3507,8 @@ static int backfill_extend(evaluation_t *eva, uint64_t start_fwd, int direction,
                 if (preferred) {
                     *anchor_out = can;
                     backfill_copy_path(states, next_idx, path_out, path_len_out);
-                    return 1;
+                    result = 1;
+                    goto done;
                 }
                 if (fallback_idx < 0) {
                     fallback_idx = next_idx;
@@ -1993,9 +3522,29 @@ static int backfill_extend(evaluation_t *eva, uint64_t start_fwd, int direction,
     if (fallback_idx >= 0) {
         *anchor_out = fallback_anchor;
         backfill_copy_path(states, fallback_idx, path_out, path_len_out);
-        return 1;
+        result = 1;
+    } else {
+        result = saw_edge || truncated ? 0 : -1;
+        if (dead_out != NULL && n_dead_out != NULL) {
+            int limit = truncated ? max_len / 2 : INT_MAX;
+            for (int i = 0; i < n_states && *n_dead_out < max_dead; i++) {
+                if (states[i].depth <= limit)
+                    dead_out[(*n_dead_out)++] = min_hash_key(states[i].kmer, k);
+            }
+        }
     }
-    return saw_edge || truncated ? 0 : -1;
+done:
+    for (int i = 0; i < n_states; i++) bf_seen_slots[state_slot[i]] = 0;
+    return result;
+}
+
+static int __attribute__((unused)) backfill_extend(evaluation_t *eva, uint64_t start_fwd,
+                                                   int direction, int min_cov, int max_len,
+                                                   uint64_t *path_out, int *path_len_out,
+                                                   uint64_t *anchor_out)
+{
+    return backfill_extend_ex(eva, start_fwd, direction, min_cov, max_len,
+                              path_out, path_len_out, anchor_out, NULL, NULL, 0);
 }
 
 static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
@@ -2004,6 +3553,7 @@ static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
         return;
     }
     if (eva->used_kmers == NULL) return;
+    if (!eva->backfill_enabled && !eva->repeat_resolve) return;
 
     int k = eva->k;
     int p = eva->h->p;
@@ -2027,34 +3577,44 @@ static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
         }
     }
 
-    char novel_fn[512], contam_fn[512];
-    snprintf(novel_fn, sizeof(novel_fn), "%s.iter%d.novel.tsv",
-             eva->output_base, eva->iteration);
-    snprintf(contam_fn, sizeof(contam_fn), "%s.iter%d.contamination.tsv",
-             eva->output_base, eva->iteration);
+    repeat_ctx_t rc;
+    memset(&rc, 0, sizeof(rc));
+    eva->n_rep_events = eva->n_rep_pass = eva->n_rep_flagged = 0;
+    eva->n_tr_loci = eva->n_tr_calls = 0;
 
-    FILE *novel_fp = fopen(novel_fn, "w");
-    FILE *contam_fp = fopen(contam_fn, "w");
-    if (novel_fp == NULL || contam_fp == NULL) {
-        fprintf(stderr, "Error: Could not open back-fill output files\n");
-        if (novel_fp) fclose(novel_fp);
-        if (contam_fp) fclose(contam_fp);
-        return;
+    FILE *novel_fp = NULL, *contam_fp = NULL;
+    if (eva->backfill_enabled) {
+        char novel_fn[512], contam_fn[512];
+        snprintf(novel_fn, sizeof(novel_fn), "%s.iter%d.novel.tsv",
+                 eva->output_base, eva->iteration);
+        snprintf(contam_fn, sizeof(contam_fn), "%s.iter%d.contamination.tsv",
+                 eva->output_base, eva->iteration);
+        novel_fp = fopen(novel_fn, "w");
+        contam_fp = fopen(contam_fn, "w");
+        if (novel_fp == NULL || contam_fp == NULL) {
+            fprintf(stderr, "Error: Could not open back-fill output files\n");
+            if (novel_fp) fclose(novel_fp);
+            if (contam_fp) fclose(contam_fp);
+            if (rp_ok) ref_pos_ctx_free(&rpctx);
+            return;
+        }
+        fprintf(novel_fp, "#LEFT_ANCHOR\tRIGHT_ANCHOR\tSEQ_LEN\tSTART_KMER_COV\tSEQUENCE\n");
+        fprintf(contam_fp, "#KMER\tKMER_COV\tREASON\n");
     }
-    fprintf(novel_fp, "#LEFT_ANCHOR\tRIGHT_ANCHOR\tSEQ_LEN\tSTART_KMER_COV\tSEQUENCE\n");
-    fprintf(contam_fp, "#KMER\tKMER_COV\tREASON\n");
 
-    uint64_t *left_path = NULL, *right_path = NULL;
+    uint64_t *left_path = NULL, *right_path = NULL, *dead_kmers = NULL;
     MALLOC(left_path, max_ext + 2);
     MALLOC(right_path, max_ext + 2);
+    MALLOC(dead_kmers, Max_Path_Num);
 
     eva->n_backfill_novel = 0;
     eva->n_backfill_contam = 0;
     eva->n_backfill_unique = 0;
     eva->n_backfill_vcf = 0;
+    eva->n_backfill_refsupported = 0;
 
-    // Iterate every NGS k-mer bucket.
-    for (int bi = 0; bi < (1 << p); bi++) {
+    // Iterate every NGS k-mer bucket (only when back-fill is enabled).
+    for (int bi = 0; eva->backfill_enabled && bi < (1 << p); bi++) {
         kc_c4_t *bucket = eva->h->h[bi];
         if (bucket == NULL) continue;
         for (khint_t it = 0; it != kh_end(bucket); it++) {
@@ -2080,39 +3640,39 @@ static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
             // avoid redundant re-analysis.
             if (u64set_contains(eva->used_kmers, y_can)) continue;
             if (eva->contam_kmers != NULL &&
-                u64set_contains(eva->contam_kmers, y_can)) continue;
+                u64set_contains(eva->contam_kmers, y_can)) {
+                // Lies on an earlier walk that could not anchor; see below.
+                unsigned char kseq[128];
+                uint64_acgt(y_can, kseq, k); kseq[k] = '\0';
+                fprintf(contam_fp, "%s\t%d\tSHARED_FAIL\n", kseq, cov);
+                eva->n_backfill_contam++;
+                continue;
+            }
 
-            // Try both strand orientations; keep the first that anchors on both sides.
-            uint64_t orientations[2];
-            orientations[0] = y_can;
-            orientations[1] = comp_rev(y_can, k);
-
+            // A single orientation suffices: walking right from the reverse
+            // complement is the mirror image of walking left from the k-mer,
+            // so the second orientation only repeated both searches. The left
+            // walk is skipped once the right walk has failed. Every k-mer a
+            // failed walk proves unanchorable (see backfill_extend_ex) goes
+            // into contam_kmers, so a contaminant contig costs a few walks
+            // instead of one walk per k-mer.
             int anchored = 0;
-            int lpl = 0, rpl = 0;
+            int lpl = 0, rpl = 0, n_dead = 0;
             uint64_t left_anchor = 0, right_anchor = 0;
-            int r_left_last = -1, r_right_last = -1;
             uint64_t used_y_fwd = y_can;
-
-            for (int o = 0; o < 2; o++) {
-                int tmp_lpl = 0, tmp_rpl = 0;
-                uint64_t tmp_la = 0, tmp_ra = 0;
-                int r_right = backfill_extend(eva, orientations[o], +1,
-                                              min_cov, max_ext,
-                                              right_path, &tmp_rpl, &tmp_ra);
-                int r_left = backfill_extend(eva, orientations[o], -1,
-                                             min_cov, max_ext,
-                                             left_path, &tmp_lpl, &tmp_la);
-                r_left_last = r_left;
-                r_right_last = r_right;
-                if (r_left == 1 && r_right == 1) {
-                    anchored = 1;
-                    lpl = tmp_lpl;
-                    rpl = tmp_rpl;
-                    left_anchor = tmp_la;
-                    right_anchor = tmp_ra;
-                    used_y_fwd = orientations[o];
-                    break;
-                }
+            int r_right_last = backfill_extend_ex(eva, y_can, +1, min_cov, max_ext,
+                                                  right_path, &rpl, &right_anchor,
+                                                  dead_kmers, &n_dead, Max_Path_Num);
+            int r_left_last = -2;  // not attempted
+            if (r_right_last == 1) {
+                r_left_last = backfill_extend_ex(eva, y_can, -1, min_cov, max_ext,
+                                                 left_path, &lpl, &left_anchor,
+                                                 dead_kmers, &n_dead, Max_Path_Num);
+            }
+            if (r_left_last == 1 && r_right_last == 1) {
+                anchored = 1;
+            } else if (eva->contam_kmers != NULL) {
+                for (int di = 0; di < n_dead; di++) u64set_add(eva->contam_kmers, dead_kmers[di]);
             }
 
             if (anchored) {
@@ -2143,13 +3703,15 @@ static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
                 fprintf(novel_fp, "%s\t%s\t%d\t%d\t%s\n",
                         la_seq, ra_seq, seq_len, cov, seq_buf);
 
-                // Also emit a VCF record tagged SOURCE=BACKFILL when both
-                // anchors resolve uniquely on the same reference contig.
+                // Place the path on the reference. A unique placement is
+                // emitted now (SOURCE=BACKFILL); a path whose anchors are
+                // multi-copy k-mers becomes a repeat event that is resolved
+                // after the walk loop from read-level linkage.
                 if (rp_ok && lpl > 0 && rpl > 0) {
                     uint64_t left_walk_fwd  = left_path[lpl - 1];
                     uint64_t right_walk_fwd = right_path[rpl - 1];
-                    int emitted = emit_backfill_vcf(
-                        eva, &rpctx,
+                    int emitted = backfill_place_path(
+                        eva, &rpctx, &rc,
                         left_anchor, left_walk_fwd,
                         right_anchor, right_walk_fwd,
                         seq_buf, seq_len, cov);
@@ -2176,10 +3738,7 @@ static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
                 // dead-end/continuation target rather than a valid anchor.
                 unsigned char kseq[128];
                 uint64_acgt(y_can, kseq, k); kseq[k] = '\0';
-                const char *reason;
-                if (r_left_last != 1 && r_right_last != 1) reason = "BOTH_SIDES_FAIL";
-                else if (r_right_last != 1)               reason = "RIGHT_FAIL";
-                else                                       reason = "LEFT_FAIL";
+                const char *reason = r_right_last != 1 ? "RIGHT_FAIL" : "LEFT_FAIL";
                 fprintf(contam_fp, "%s\t%d\t%s\n", kseq, cov, reason);
                 if (eva->contam_kmers != NULL) {
                     u64set_add(eva->contam_kmers, y_can);
@@ -2191,14 +3750,20 @@ static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
 
     free(left_path);
     free(right_path);
-    fclose(novel_fp);
-    fclose(contam_fp);
+    free(dead_kmers);
+    if (novel_fp) fclose(novel_fp);
+    if (contam_fp) fclose(contam_fp);
+    if (eva->backfill_enabled) {
+        fprintf(stderr,
+                "Back-fill (iter %d): unique-NGS=%d, novel=%d, contamination=%d, vcf-emitted=%d, "
+                "ref-supported=%d\n",
+                eva->iteration, eva->n_backfill_unique,
+                eva->n_backfill_novel, eva->n_backfill_contam,
+                eva->n_backfill_vcf, eva->n_backfill_refsupported);
+    }
+    if (rp_ok && eva->repeat_resolve) repeat_resolution_run(eva, &rpctx, &rc);
+    repeat_ctx_free(&rc);
     if (rp_ok) ref_pos_ctx_free(&rpctx);
-    fprintf(stderr,
-            "Back-fill (iter %d): unique-NGS=%d, novel=%d, contamination=%d, vcf-emitted=%d\n",
-            eva->iteration, eva->n_backfill_unique,
-            eva->n_backfill_novel, eva->n_backfill_contam,
-            eva->n_backfill_vcf);
 }
 
 // Fix memory management in main iteration loop
@@ -2211,6 +3776,8 @@ int main(int argc, char *argv[])
     int backfill_enabled = 1; // Back-fill of unique NGS k-mers enabled by default
     int backfill_max_ext = 0; // 0 => use insert_size
     int backfill_min_cov_override = 0; // 0 => use -a value
+    int repeat_resolve = 1;   // read-level placement of repeat / tandem variants
+    int repeat_window = 0;    // 0 => use insert_size
     char *output_base = NULL;
 
     ketopt_t o = KETOPT_INIT;
@@ -2221,6 +3788,8 @@ int main(int argc, char *argv[])
         { "backfill-len", ko_required_argument, 130 },
         { "backfill-min-cov", ko_required_argument, 131 },
         { "help", ko_no_argument, 132 },
+        { "no-repeat-resolve", ko_no_argument, 133 },
+        { "repeat-window", ko_required_argument, 134 },
         { 0, 0, 0 }
     };
     
@@ -2253,6 +3822,12 @@ int main(int argc, char *argv[])
         }
         else if (c == 131) {
             backfill_min_cov_override = atoi(o.arg);
+        }
+        else if (c == 133) {
+            repeat_resolve = 0;
+        }
+        else if (c == 134) {
+            repeat_window = atoi(o.arg);
         }
         else if (c == 'o') output_base = o.arg;
     }
@@ -2334,6 +3909,13 @@ int main(int argc, char *argv[])
     eva.contam_kmers = u64set_init();
     eva.backfill_min_cov = backfill_min_cov_override > 0 ? backfill_min_cov_override : assem_min_cov;
     eva.backfill_max_ext = backfill_max_ext > 0 ? backfill_max_ext : insert_size;
+    eva.backfill_enabled = backfill_enabled;
+
+    // Repeat resolution state
+    eva.repeat_resolve = repeat_resolve;
+    eva.repeat_window = repeat_window > 0 ? repeat_window : insert_size;
+    eva.ngs_files = &argv[o.ind + 1];
+    eva.n_ngs_files = f_num - 1;
 
     char *current_ref = argv[o.ind];
     for (int iter = 1; iter <= num_iters; iter++) {
@@ -2356,7 +3938,18 @@ int main(int argc, char *argv[])
 
         fprintf(vcf_fp, "##INFO=<ID=KMER_COV,Number=1,Type=Integer,Description=\"K-mer coverage of the variant path\">\n");
         fprintf(vcf_fp, "##INFO=<ID=VARTYPE,Number=1,Type=String,Description=\"Variant type (INS, DEL, SUB)\">\n");
-        fprintf(vcf_fp, "##INFO=<ID=SOURCE,Number=1,Type=String,Description=\"Origin of the variant call: VARCALL (reference-anchored variant calling with path assembly) or BACKFILL (recovered from NGS-unique k-mers via greedy De Bruijn graph walk with two-sided reference anchoring)\">\n");
+        fprintf(vcf_fp, "##INFO=<ID=SOURCE,Number=1,Type=String,Description=\"Origin of the variant call: VARCALL (reference-anchored variant calling with path assembly), BACKFILL (recovered from NGS-unique k-mers via greedy De Bruijn graph walk with two-sided reference anchoring), REPEAT (back-fill allele with several candidate repeat copies, placed by read-level linkage to copy-specific k-mers) or TANDEM (tandem-array length change genotyped from reads spanning the array)\">\n");
+        fprintf(vcf_fp, "##INFO=<ID=REP_COPIES,Number=1,Type=Integer,Description=\"Number of candidate repeat copies the allele could be placed at\">\n");
+        fprintf(vcf_fp, "##INFO=<ID=ALT_COPIES,Number=1,Type=Integer,Description=\"Estimated number of copies carrying the allele, from the alt/ref k-mer coverage ratio\">\n");
+        fprintf(vcf_fp, "##INFO=<ID=LINK_ALT,Number=1,Type=Integer,Description=\"Reads or read pairs linking the alt allele to k-mers unique to this copy\">\n");
+        fprintf(vcf_fp, "##INFO=<ID=LINK_REF,Number=1,Type=Integer,Description=\"Reads or read pairs linking the reference allele to k-mers unique to this copy\">\n");
+        fprintf(vcf_fp, "##INFO=<ID=RESOLVE,Number=1,Type=String,Description=\"How the copy was chosen: LINKED, ELIMINATION (remaining copies linked to the reference allele), ALL_COPIES; or why it was not: AMBIGUOUS (no copy-specific reads), MIXED (both alleles linked to this copy)\">\n");
+        fprintf(vcf_fp, "##INFO=<ID=PERIOD,Number=1,Type=Integer,Description=\"Unit length of the tandem array\">\n");
+        fprintf(vcf_fp, "##INFO=<ID=SPAN_READS,Number=1,Type=Integer,Description=\"Reads spanning the tandem array between its unique flanks\">\n");
+        fprintf(vcf_fp, "##INFO=<ID=SPAN_SUPPORT,Number=1,Type=Integer,Description=\"Spanning reads supporting the called allele\">\n");
+        fprintf(vcf_fp, "##INFO=<ID=REF_COV,Number=1,Type=Integer,Description=\"Median read coverage of the reference allele's single-copy k-mers at the locus\">\n");
+        fprintf(vcf_fp, "##FILTER=<ID=RefSupported,Description=\"Alternative allele assembled from reads at a single-copy locus whose reference allele is also supported by the reads (sequence duplicated in the sample, or a mixed sample); not applied by --fix\">\n");
+        fprintf(vcf_fp, "##FILTER=<ID=RepeatAmbiguous,Description=\"Allele present in the reads but its repeat copy could not be determined; not applied by --fix\">\n");
         fprintf(vcf_fp, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
 
         // Count current reference k-mers
@@ -2399,10 +3992,12 @@ int main(int argc, char *argv[])
         // Back-fill: analyze NGS-unique k-mers that variant calling did not consume.
         // Must run BEFORE closing vcf_fp because back-fill emits its own VCF
         // records (tagged SOURCE=BACKFILL) into the same file.
-        if (backfill_enabled) {
-            fprintf(stderr, "Running back-fill for iteration %d...\n", iter);
+        if (backfill_enabled || repeat_resolve) {
+            fprintf(stderr, "Running back-fill%s for iteration %d...\n",
+                    repeat_resolve ? " and repeat resolution" : "", iter);
             backfill_unique_kmers(&eva, current_ref);
         }
+        flush_deferred_varcalls(&eva);
         fclose(vcf_fp);
 
         // Apply corrections if requested and we found any unique variations.
@@ -2488,6 +4083,10 @@ void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size,
     fprintf(stderr, "  --no-backfill       disable back-fill of NGS-unique k-mers\n");
     fprintf(stderr, "  --backfill-len INT  max extension length per side for back-fill [uses -l]\n");
     fprintf(stderr, "  --backfill-min-cov INT  min NGS k-mer coverage for back-fill [uses -a]\n");
+    fprintf(stderr, "  --no-repeat-resolve     do not place variants in multi-copy repeats or\n");
+    fprintf(stderr, "                          genotype tandem arrays (skips the extra read pass)\n");
+    fprintf(stderr, "  --repeat-window INT     bp around a repeat copy searched for copy-specific\n");
+    fprintf(stderr, "                          k-mers [uses -l]\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "Examples:\n");
     fprintf(stderr, "  ProGenFixer ref_genome.fa reads.fq -o results --fix\n");
