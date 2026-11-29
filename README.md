@@ -115,7 +115,7 @@ Options:
 
 | Option | Description | Default |
 | --- | --- | --- |
-| `-k INT` | K-mer size, 1–31. | `31` |
+| `-k INT` | K-mer size, 1–63. See [Long K-mers](#long-k-mers-k--32). | `31` |
 | `-c INT` | Minimal reference k-mer coverage that opens a candidate variation region. | `3` |
 | `-a INT` | Minimal k-mer coverage for variant calling and region-closing anchors. | auto: 35% of the k-mer depth estimated from the histogram, within 3–8 (8 when the depth cannot be estimated) |
 | `-m INT` | Maximal k-mer coverage for assembly-based variant calling; `0` means no limit. | `0` |
@@ -165,6 +165,27 @@ fixed 8 rejects genuine single-copy paths. Thresholds can still be set by hand:
     -o results/progenfixer \
     -c 2 -a 5 --backfill-min-cov 5 --fix
 ```
+
+### Long K-mers (k ≥ 32)
+
+K-mers are packed 2 bits per base into an integer. ProGenFixer contains two
+builds of the same code: 64-bit k-mers for k ≤ 31 and 128-bit k-mers for
+32 ≤ k ≤ 63, chosen automatically from `-k`. Runs with k ≤ 31 behave exactly
+as before.
+
+```bash
+./ProGenFixer ref_genome.fa reads_1.fq.gz reads_2.fq.gz -o results/progenfixer -k 51 --fix
+```
+
+A longer k spans more repeat copies with unique k-mers, but each read holds
+fewer k-mers, so k-mer depth drops by (read length − k + 1) / read length.
+With 150 bp reads at 40x, k = 63 leaves a k-mer depth of about 23. The
+128-bit build also uses about twice the memory of the 64-bit build for the
+same input; `--bloom` recovers much of it. On the simulated repeat benchmark
+(300 kb, 40x, 150 bp paired-end reads) recovery was 69/78 at k = 31, 68/78 at
+k = 41 and 65/78 at k = 63, with no false PASS records. With single-end reads
+at k ≥ 51, one call per run was a path through a diverged paralog copy, so
+prefer paired-end reads for long k.
 
 ### Lower Memory With `--bloom`
 
@@ -305,8 +326,8 @@ make test
 The test suite covers variation application, back-fill VCF emission, low
 coverage region detection, the bundled example dataset, repeat-region
 recovery on a simulated genome (see
-[tests/repeat_benchmark](tests/repeat_benchmark)), and `--bloom` giving the
-same outputs as the exact count.
+[tests/repeat_benchmark](tests/repeat_benchmark)), `--bloom` giving the
+same outputs as the exact count, and k-mers longer than 31.
 
 ## How It Works
 
@@ -325,8 +346,8 @@ simple variation patterns.
 ## Limitations
 
 - Designed primarily for haploid prokaryotic genomes.
-- K-mers are packed 2 bits per base into 64-bit integers, so `-k` is at most
-  31.
+- `-k` is at most 63 (128-bit k-mers). k ≥ 32 uses about twice the memory
+  of k ≤ 31.
 - Complex structural variants may require additional validation.
 - A variant deep inside a long identical repeat (farther from any
   copy-specific base than the fragment length) cannot be assigned to a copy

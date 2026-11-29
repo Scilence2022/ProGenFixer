@@ -15,8 +15,15 @@ endif
 
 all: $(PROG)
 
-ProGenFixer: ProGenFixer.c kthread.c khashl.h ketopt.h kseq.h kthread.h bbf.h
-	$(CC) $(CFLAGS) -o $@ ProGenFixer.c kthread.c $(LIBS) -lpthread
+HEADERS = khashl.h ketopt.h kseq.h kthread.h bbf.h
+
+# ProGenFixer.c is compiled twice: with 64-bit k-mers (k <= 31, the real
+# main) and with 128-bit k-mers (k <= 63, entered through pgf_main_k128).
+ProGenFixer: ProGenFixer.c kthread.c progenfixer_k128.o $(HEADERS)
+	$(CC) $(CFLAGS) -DPGF_DISPATCH -o $@ ProGenFixer.c progenfixer_k128.o kthread.c $(LIBS) -lpthread
+
+progenfixer_k128.o: ProGenFixer.c $(HEADERS)
+	$(CC) $(CFLAGS) -DPGF_KMER_BITS=128 -DPGF_ENTRY=pgf_main_k128 -c -o $@ ProGenFixer.c
 
 install: $(PROG)
 	install -d "$(DESTDIR)$(BINDIR)"
@@ -32,6 +39,7 @@ test: $(PROG)
 	bash tests/test_example_dataset.sh
 	bash tests/test_repeat_resolution.sh
 	bash tests/test_bloom_filter.sh
+	bash tests/test_large_k.sh
 
 clean:
-	rm -fr *.dSYM $(PROG)
+	rm -fr *.dSYM *.o $(PROG)

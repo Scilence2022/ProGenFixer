@@ -7,8 +7,7 @@
 #   1. VCFs and corrected FASTAs equal a run without --bloom, also with an
 #      undersized filter (high false-positive rate) and with gzipped input.
 #   2. The histogram equals the baseline from coverage 2 up; coverage 1 is 0.
-#   3. -k above the 64-bit packing limit and an out-of-range --bloom-bits
-#      are rejected.
+#   3. An out-of-range --bloom-bits is rejected.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -71,12 +70,6 @@ else
     fail=1
 fi
 
-if "$pgf" bench/ref.fa bench/reads_1.fq -o bad -k 32 >/dev/null 2>&1; then
-    echo "FAIL -k 32 was accepted"
-    fail=1
-else
-    echo "ok   -k 32 is rejected"
-fi
 if "$pgf" bench/ref.fa bench/reads_1.fq -o bad --bloom-bits 20 >/dev/null 2>&1; then
     echo "FAIL --bloom-bits 20 was accepted"
     fail=1
