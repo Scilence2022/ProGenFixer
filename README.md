@@ -87,13 +87,13 @@ Release maintainers should follow [docs/RELEASE.md](docs/RELEASE.md).
 Build a container image from the repository root:
 
 ```bash
-apptainer build progenfixer_v1.1.0.sif containers/Apptainer.def
+apptainer build progenfixer_v1.2.0.sif containers/Apptainer.def
 ```
 
 Run:
 
 ```bash
-apptainer run progenfixer_v1.1.0.sif --help
+apptainer run progenfixer_v1.2.0.sif --help
 ```
 
 See [containers/README.md](containers/README.md) for a containerized example
@@ -117,7 +117,7 @@ Options:
 | --- | --- | --- |
 | `-k INT` | K-mer size. | `31` |
 | `-c INT` | Minimal reference k-mer coverage that opens a candidate variation region. | `3` |
-| `-a INT` | Minimal k-mer coverage for variant calling and region-closing anchors. | `8` |
+| `-a INT` | Minimal k-mer coverage for variant calling and region-closing anchors. | auto: 35% of the k-mer depth estimated from the histogram, within 3–8 (8 when the depth cannot be estimated) |
 | `-m INT` | Maximal k-mer coverage for assembly-based variant calling; `0` means no limit. | `0` |
 | `-l INT` | Maximal assembly length. | `1000` |
 | `-t INT` | Number of k-mer counting threads. | `3` |
@@ -153,7 +153,10 @@ Iterative correction:
     -n 3 --fix
 ```
 
-Lower thresholds for low-depth data after inspecting the histogram:
+`-a` is chosen from the k-mer histogram unless given (the log line
+`K-mer depth estimate: D; using -a N` shows the choice). It stays at 8 for
+k-mer depths of about 23 and above, and is lowered for low-depth data, where a
+fixed 8 rejects genuine single-copy paths. Thresholds can still be set by hand:
 
 ```bash
 ./ProGenFixer ref_genome.fa reads.fq.gz \
@@ -184,7 +187,7 @@ ProGenFixer writes VCFv4.5-compatible files with these metadata fields:
 
 ```text
 ##fileformat=VCFv4.5
-##ProGenFixerVersion=v1.1.0
+##ProGenFixerVersion=v1.2.0
 ##INFO=<ID=KMER_COV,Number=1,Type=Integer,Description="K-mer coverage of the variant path">
 ##INFO=<ID=VARTYPE,Number=1,Type=String,Description="Variant type (INS, DEL, SUB)">
 ##INFO=<ID=SOURCE,Number=1,Type=String,Description="Origin of the variant call: VARCALL, BACKFILL, REPEAT or TANDEM">

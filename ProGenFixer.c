@@ -16,7 +16,7 @@
 #include "kseq.h" // FASTA/Q parser
 KSEQ_INIT(gzFile, gzread)
 
-#define PROGENFIXER_VERSION "v1.1.0"
+#define PROGENFIXER_VERSION "v1.2.0"
 
 // Forward declaration to avoid implicit declaration warning for usage()
 void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size, float error_rate, int max_assem_cov);
@@ -35,6 +35,10 @@ void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size,
 #define LOW_COV_INIT 10000
 #define MAX_EXTENT_RECURSION 5
 #define MAX_EXTENT_DISTANCE 1000
+
+#define AUTO_ASSEM_FRAC 0.35   // automatic -a: fraction of single-copy k-mer depth
+#define AUTO_ASSEM_MIN 3
+#define AUTO_ASSEM_MAX 8
 
 #define DEBUG 0
 
@@ -742,7 +746,22 @@ static void worker_hist(void *data, long i, int tid) // callback for kt_for()
 		}
 }
 
-static void print_hist(const kc_c4x_t *h, int n_thread, const char *output_base)
+// Main coverage peak of a k-mer histogram: the most frequent coverage after
+// the first trough that follows the error k-mers at coverage 1-2. Returns 0
+// when no trough is found (e.g. tiny inputs).
+static int histogram_depth_peak(const uint64_t *cnt, int n)
+{
+    int c = 1;
+    while (c + 1 < n && cnt[c + 1] <= cnt[c]) c++;   // walk down the error slope
+    if (c + 1 >= n || c < 2) return 0;
+    int peak = c;
+    for (int i = c; i < n; i++) if (cnt[i] > cnt[peak]) peak = i;
+    return cnt[peak] > cnt[c] ? peak : 0;
+}
+
+// Writes <output_base>.histo and returns the estimated single-copy k-mer
+// depth (0 if unknown).
+static int print_hist(const kc_c4x_t *h, int n_thread, const char *output_base)
 {
 	hist_aux_t a;
 	uint64_t *cnt; // Changed from fixed array to pointer
@@ -760,7 +779,7 @@ static void print_hist(const kc_c4x_t *h, int n_thread, const char *output_base)
 			// Cleanup partially allocated memory
 			while (--j >= 0) free(a.cnt[j].c);
 			free(a.cnt);
-			return; // Exit if allocation fails
+			return 0; // Exit if allocation fails
 		}
 	}
 
@@ -773,7 +792,7 @@ static void print_hist(const kc_c4x_t *h, int n_thread, const char *output_base)
 		// Cleanup worker thread allocations
 		for (j = 0; j < n_thread; ++j) free(a.cnt[j].c);
 		free(a.cnt);
-		return; // Exit if allocation fails
+		return 0; // Exit if allocation fails
 	}
 
 	// Aggregate counts from threads
@@ -793,7 +812,9 @@ static void print_hist(const kc_c4x_t *h, int n_thread, const char *output_base)
 	FILE *fp = fopen(histo_fn, "w");
 	if (!fp) {
 		fprintf(stderr, "Error: Could not open histogram file %s\n", histo_fn);
-		return;
+		int depth = histogram_depth_peak(cnt, (int)hist_size);
+		free(cnt);
+		return depth;
 	}
 	
 	// Write histogram data to file
@@ -803,8 +824,9 @@ static void print_hist(const kc_c4x_t *h, int n_thread, const char *output_base)
 	fclose(fp);
 	fprintf(stderr, "K-mer histogram written to %s\n", histo_fn);
 
-	// Free the aggregated count array
+	int depth = histogram_depth_peak(cnt, (int)hist_size);
 	free(cnt);
+	return depth;
 }
 
 
@@ -2353,6 +2375,8 @@ static int __attribute__((unused)) emit_backfill_vcf(evaluation_t *eva, ref_pos_
 #define TR_MIN_SUPPORT        3     // spanning reads supporting the new allele
 #define TR_MIN_FRAC           0.7   // fraction of spanning reads that must agree
 #define TR_MAX_ALLELES        200   // spanning reads stored per array
+#define TR_FLANK_KMERS        8     // anchoring k-mers per flank (shifts 0..TR_FLANK_STEP*7)
+#define TR_FLANK_STEP         4
 #define TR_PARTIAL_FLANK      12    // bases of the second flank required when
                                     // only one full flank k-mer is in the read
 #define TAG_BLOOM_BITS        26
@@ -2371,9 +2395,14 @@ typedef struct {
     int cidx;
     uint32_t a, b;           // 0-based reference segment [a, b) between flanks
     int period;
-    uint64_t lf_can, rf_can; // canonical flank k-mers
-    int lf_fwd_is_can, rf_fwd_is_can;
-    char lf_seq[33], rf_seq[33]; // flank k-mers, reference strand
+    // Unique flank k-mers on each side. Index 0 is the k-mer adjacent to the
+    // segment; the others are shifted outward by *_shift[j] bases so that a
+    // read with a sequencing error in the adjacent k-mer can still anchor.
+    int n_lf, n_rf;
+    uint64_t lf_can[TR_FLANK_KMERS], rf_can[TR_FLANK_KMERS];
+    int lf_fwd_is_can[TR_FLANK_KMERS], rf_fwd_is_can[TR_FLANK_KMERS];
+    int lf_shift[TR_FLANK_KMERS], rf_shift[TR_FLANK_KMERS];
+    char lf_seq[33], rf_seq[33]; // adjacent flank k-mers, reference strand
     char **alleles;          // segments observed in spanning reads (ref strand)
     int n_alleles, cap_alleles;
 } tr_locus_t;
@@ -2764,10 +2793,29 @@ static void tr_consider(ref_pos_ctx_t *ctx, repeat_ctx_t *rc, int k, int cidx,
     t->a = a;
     t->b = b;
     t->period = period;
-    t->lf_can = lcan;
-    t->rf_can = rcan;
-    t->lf_fwd_is_can = lfwd;
-    t->rf_fwd_is_can = rfwd;
+    t->n_lf = t->n_rf = 0;
+    for (int j = 0; j < TR_FLANK_KMERS; j++) {
+        int sh = j * TR_FLANK_STEP;
+        uint64_t can;
+        int fwd;
+        if (j == 0) { can = lcan; fwd = lfwd; }
+        else if (!unique_kmer_at(ctx, cidx, (int64_t)lf - sh, k, &can, &fwd)) continue;
+        t->lf_can[t->n_lf] = can;
+        t->lf_fwd_is_can[t->n_lf] = fwd;
+        t->lf_shift[t->n_lf] = sh;
+        t->n_lf++;
+    }
+    for (int j = 0; j < TR_FLANK_KMERS; j++) {
+        int sh = j * TR_FLANK_STEP;
+        uint64_t can;
+        int fwd;
+        if (j == 0) { can = rcan; fwd = rfwd; }
+        else if (!unique_kmer_at(ctx, cidx, (int64_t)rf + sh, k, &can, &fwd)) continue;
+        t->rf_can[t->n_rf] = can;
+        t->rf_fwd_is_can[t->n_rf] = fwd;
+        t->rf_shift[t->n_rf] = sh;
+        t->n_rf++;
+    }
     memcpy(t->lf_seq, ctx->contig_seqs[cidx] + lf, (size_t)k);
     t->lf_seq[k] = '\0';
     memcpy(t->rf_seq, ctx->contig_seqs[cidx] + rf, (size_t)k);
@@ -2893,8 +2941,12 @@ static void repeat_build_tags(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx_
         }
     }
     for (int t = 0; t < rc->n_trs; t++) {
-        tag_index_add(ti, rc->trs[t].lf_can, TAG_TR_LEFT, t, rc->trs[t].lf_fwd_is_can);
-        tag_index_add(ti, rc->trs[t].rf_can, TAG_TR_RIGHT, t, rc->trs[t].rf_fwd_is_can);
+        for (int j = 0; j < rc->trs[t].n_lf; j++)
+            tag_index_add(ti, rc->trs[t].lf_can[j], TAG_TR_LEFT, t * TR_FLANK_KMERS + j,
+                          rc->trs[t].lf_fwd_is_can[j]);
+        for (int j = 0; j < rc->trs[t].n_rf; j++)
+            tag_index_add(ti, rc->trs[t].rf_can[j], TAG_TR_RIGHT, t * TR_FLANK_KMERS + j,
+                          rc->trs[t].rf_fwd_is_can[j]);
     }
 }
 
@@ -2996,8 +3048,9 @@ static int tr_extract_from_read(tr_locus_t *t, int k, const char *read, int len,
     }
     R[len] = '\0';
     if (!fwd) acgt_revcomp_inplace(R, len);
-    int lo = hl ? (fwd ? hl->off : len - hl->off - k) : -1; // left flank start in R
-    int ro = hr ? (fwd ? hr->off : len - hr->off - k) : -1; // right flank start in R
+    // Where the segment starts / ends in R, from whichever flank k-mer hit.
+    int lo = hl ? (fwd ? hl->off : len - hl->off - k) + t->lf_shift[hl->id % TR_FLANK_KMERS] : -1;
+    int ro = hr ? (fwd ? hr->off : len - hr->off - k) - t->rf_shift[hr->id % TR_FLANK_KMERS] : -1;
 
     int from = -1, to = -1;
     const int M = TR_PARTIAL_FLANK;
@@ -3067,18 +3120,19 @@ static int process_fragment(repeat_ctx_t *rc, frag_buf_t *fb, int k,
         for (int i = 0; i < fb->n; i++) {
             const frag_hit_t *h0 = &fb->h[i];
             if (h0->kind != TAG_TR_LEFT && h0->kind != TAG_TR_RIGHT) continue;
-            if (!frag_seen_add(fb, h0->id)) continue;   // one allele per fragment
+            int tid = h0->id / TR_FLANK_KMERS;
+            if (!frag_seen_add(fb, tid)) continue;   // one allele per fragment
             for (int mate = 0; mate < 2; mate++) {
                 if (seqs[mate] == NULL) continue;
                 const frag_hit_t *hl = NULL, *hr = NULL;
                 for (int j = 0; j < fb->n; j++) {
                     const frag_hit_t *h = &fb->h[j];
-                    if (h->id != h0->id || h->mate != mate) continue;
+                    if (h->id / TR_FLANK_KMERS != tid || h->mate != mate) continue;
                     if (h->kind == TAG_TR_LEFT && hl == NULL) hl = h;
                     if (h->kind == TAG_TR_RIGHT && hr == NULL) hr = h;
                 }
                 if (hl == NULL && hr == NULL) continue;
-                if (tr_extract_from_read(&rc->trs[h0->id], k, seqs[mate], lens[mate], hl, hr))
+                if (tr_extract_from_read(&rc->trs[tid], k, seqs[mate], lens[mate], hl, hr))
                     break;
             }
         }
@@ -3776,6 +3830,7 @@ int main(int argc, char *argv[])
     int backfill_enabled = 1; // Back-fill of unique NGS k-mers enabled by default
     int backfill_max_ext = 0; // 0 => use insert_size
     int backfill_min_cov_override = 0; // 0 => use -a value
+    int assem_min_cov_set = 0; // -a given explicitly; otherwise derived from depth
     int repeat_resolve = 1;   // read-level placement of repeat / tandem variants
     int repeat_window = 0;    // 0 => use insert_size
     char *output_base = NULL;
@@ -3806,7 +3861,7 @@ int main(int argc, char *argv[])
         if (c == 'k') k = atoi(o.arg);
         else if (c == 't') n_thread = atoi(o.arg);
         else if (c == 'c') min_cov = atoi(o.arg);
-        else if (c == 'a') assem_min_cov = atoi(o.arg);
+        else if (c == 'a') { assem_min_cov = atoi(o.arg); assem_min_cov_set = 1; }
         else if (c == 'm') max_assem_cov = atoi(o.arg);
         else if (c == 'l') insert_size = atoi(o.arg); 
         else if (c == 'e') error_rate = atof(o.arg);
@@ -3873,8 +3928,22 @@ int main(int argc, char *argv[])
         c_f_n = c_f_n + 1;
     }
 
-    // Update the print_hist call to include the output_base parameter
-    print_hist(h, n_thread, output_base);
+    int kmer_depth = print_hist(h, n_thread, output_base);
+
+    // Without -a, scale the assembly / anchor threshold to the read depth: 35%
+    // of the single-copy k-mer depth, clamped to [3, 8]. At >= ~23x k-mer depth
+    // this is the former fixed default of 8; at low depth a fixed 8 rejects
+    // genuine single-copy paths whose k-mer counts dip below it.
+    if (!assem_min_cov_set) {
+        if (kmer_depth > 0) {
+            int a = (int)(AUTO_ASSEM_FRAC * kmer_depth + 0.5);
+            if (a < AUTO_ASSEM_MIN) a = AUTO_ASSEM_MIN;
+            if (a > AUTO_ASSEM_MAX) a = AUTO_ASSEM_MAX;
+            assem_min_cov = a;
+        }
+        fprintf(stderr, "K-mer depth estimate: %d; using -a %d%s\n", kmer_depth, assem_min_cov,
+                kmer_depth > 0 ? "" : " (depth unknown, default)");
+    }
 
     //fprintf(stderr, "Analyzing k-mers of reference sequence ......\n");
     //hr = count_file(argv[o.ind + 1], k, p, block_size, n_thread);
@@ -4071,7 +4140,9 @@ void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size,
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -k INT     k-mer size [%d]\n", k);
     fprintf(stderr, "  -c INT     minimal k-mer coverage for identifying variation regions [%d]\n", min_cov);
-    fprintf(stderr, "  -a INT     minimal k-mer coverage for assemble-based variant calling [%d]\n", assem_min_cov);
+    fprintf(stderr, "  -a INT     minimal k-mer coverage for assemble-based variant calling\n");
+    fprintf(stderr, "             [auto: 35%% of k-mer depth, within 3-%d; %d if depth unknown]\n",
+            AUTO_ASSEM_MAX, assem_min_cov);
     fprintf(stderr, "  -m INT     maximal k-mer coverage for assemble-based variant calling [%d, 0=no limit]\n", max_assem_cov);
     fprintf(stderr, "  -l INT     maximal assembly length [%d]\n", insert_size);
     fprintf(stderr, "  -t INT     number of threads [%d]\n", n_thread);
