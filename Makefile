@@ -15,7 +15,7 @@ endif
 
 all: $(PROG)
 
-ProGenFixer: ProGenFixer.c kthread.c khashl.h ketopt.h kseq.h kthread.h
+ProGenFixer: ProGenFixer.c kthread.c khashl.h ketopt.h kseq.h kthread.h bbf.h
 	$(CC) $(CFLAGS) -o $@ ProGenFixer.c kthread.c $(LIBS) -lpthread
 
 install: $(PROG)
@@ -31,6 +31,7 @@ test: $(PROG)
 	bash tests/test_min_cov_region_detection.sh
 	bash tests/test_example_dataset.sh
 	bash tests/test_repeat_resolution.sh
+	bash tests/test_bloom_filter.sh
 
 clean:
 	rm -fr *.dSYM $(PROG)

@@ -115,7 +115,7 @@ Options:
 
 | Option | Description | Default |
 | --- | --- | --- |
-| `-k INT` | K-mer size. | `31` |
+| `-k INT` | K-mer size, 1–31. | `31` |
 | `-c INT` | Minimal reference k-mer coverage that opens a candidate variation region. | `3` |
 | `-a INT` | Minimal k-mer coverage for variant calling and region-closing anchors. | auto: 35% of the k-mer depth estimated from the histogram, within 3–8 (8 when the depth cannot be estimated) |
 | `-m INT` | Maximal k-mer coverage for assembly-based variant calling; `0` means no limit. | `0` |
@@ -129,6 +129,8 @@ Options:
 | `--backfill-min-cov INT` | Minimum NGS k-mer coverage for back-fill. | uses `-a` |
 | `--no-repeat-resolve` | Do not place variants in multi-copy repeats or genotype tandem arrays (skips the extra pass over the reads). | off |
 | `--repeat-window INT` | Distance (bp) around a candidate repeat copy searched for copy-specific k-mers. | uses `-l` |
+| `--bloom` | Drop k-mers seen only once in the reads with a Bloom filter before counting. Saves memory and costs one extra pass over the reads. See [Lower Memory With `--bloom`](#lower-memory-with---bloom). | off |
+| `--bloom-bits INT` | Bloom filter size as 2^INT bits (21–40). Implies `--bloom`. | about 2 bits per input base |
 | `-h`, `--help` | Show help. | |
 
 ## Run Examples
@@ -163,6 +165,34 @@ fixed 8 rejects genuine single-copy paths. Thresholds can still be set by hand:
     -o results/progenfixer \
     -c 2 -a 5 --backfill-min-cov 5 --fix
 ```
+
+### Lower Memory With `--bloom`
+
+Most distinct k-mers in a read set are sequencing errors seen only once, and
+they take up most of the NGS k-mer table. `--bloom` counts in two passes,
+following [yak](https://github.com/lh3/yak) `count -b`:
+
+1. The reads pass through a blocked Bloom filter, and a k-mer enters the table
+   only from its second sighting.
+2. The counts are reset and the reads are read again, counting only k-mers
+   already in the table. Entries created by Bloom false positives end at count
+   1 and are removed.
+
+Every k-mer seen at least twice keeps its exact count, so with the default
+thresholds (all of them at least 2) the VCF and FASTA outputs match a run
+without `--bloom`. K-mers seen once have coverage 0, so `-c 1` or `-a 1` act
+as 2. Bin 1 of `*.histo` is 0. The read files are read twice, so they must be
+regular files, not pipes.
+
+```bash
+./ProGenFixer ref_genome.fa reads_1.fq.gz reads_2.fq.gz -o results/progenfixer --bloom --fix
+```
+
+The log reports the filter's fill and estimated false-positive rate. A high
+rate only reduces the memory saved; it never changes counts. On a simulated
+1 Mb genome at 60x with a 1% read error rate, `--bloom` cut the distinct
+k-mers in the table from 13.2 M to 1.6 M and the peak memory of the counting
+stage from 736 MB to 401 MB, with a 16 MiB filter.
 
 ## Output Files
 
@@ -273,9 +303,10 @@ make test
 ```
 
 The test suite covers variation application, back-fill VCF emission, low
-coverage region detection, the bundled example dataset, and repeat-region
+coverage region detection, the bundled example dataset, repeat-region
 recovery on a simulated genome (see
-[tests/repeat_benchmark](tests/repeat_benchmark)).
+[tests/repeat_benchmark](tests/repeat_benchmark)), and `--bloom` giving the
+same outputs as the exact count.
 
 ## How It Works
 
@@ -294,6 +325,8 @@ simple variation patterns.
 ## Limitations
 
 - Designed primarily for haploid prokaryotic genomes.
+- K-mers are packed 2 bits per base into 64-bit integers, so `-k` is at most
+  31.
 - Complex structural variants may require additional validation.
 - A variant deep inside a long identical repeat (farther from any
   copy-specific base than the fragment length) cannot be assigned to a copy
@@ -315,7 +348,8 @@ Song, L., Wang, M., Liao, X., Wu, J., Shi, Z., Wang, R., Li, H., Liu, L., He, B.
 ## License
 
 ProGenFixer is licensed under the GNU General Public License v3.0 or later.
-See [LICENSE](LICENSE).
+See [LICENSE](LICENSE). `bbf.h` is adapted from [yak](https://github.com/lh3/yak)
+(MIT License).
 
 ## Contact
 

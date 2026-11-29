@@ -13,6 +13,7 @@ From: debian:bookworm-slim
     ketopt.h /opt/ProGenFixer/ketopt.h
     kseq.h /opt/ProGenFixer/kseq.h
     khashl.h /opt/ProGenFixer/khashl.h
+    bbf.h /opt/ProGenFixer/bbf.h
     README.md /opt/ProGenFixer/README.md
     LICENSE /opt/ProGenFixer/LICENSE
     examples/minimal/README.md /opt/ProGenFixer/examples/minimal/README.md

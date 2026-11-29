@@ -26,6 +26,13 @@ void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size,
 #define kc_c4_eq(a, b) ((a)>>KC_BITS == (b)>>KC_BITS) // lower 10 bits for counts; higher bits for k-mer
 #define kc_c4_hash(a) ((a)>>KC_BITS)
 
+#include "bbf.h" // blocked Bloom filter (optional singleton pre-filter, --bloom)
+#define BLOOM_N_HASH     4   // probes per k-mer
+#define BLOOM_BITS_MIN   (KC_BITS + BBF_BLK_SHIFT) // one 512-bit block per partition
+#define BLOOM_BITS_MAX   40  // 128 GiB
+#define BLOOM_AUTO_MAX   36  // 8 GiB: cap for the size chosen from the input
+#define MAX_KMER_SIZE    31  // k-mers are packed 2 bits/base into uint64_t
+
 #define Max_Path_Num 1000
 //#define Max_Path_Len 1000
 #define Max_Cov_Ratio 3
@@ -234,6 +241,11 @@ uint64_t min_hash_key(uint64_t x, unsigned char km_len){
 typedef struct {
     int p; // suffix length; at least 8
     kc_c4_t **h; // 1<<p hash tables
+    // Optional Bloom filter pre-pass (--bloom). Each partition h[i] gets its
+    // own filter bf[i], so kt_for() workers stay lock-free.
+    bbf_t **bf;        // NULL: no filter; otherwise 1<<p filters
+    int recount;       // 1: only count k-mers already in the table (pass 2)
+    int no_singletons; // 1: k-mers seen once were dropped from the table
 } kc_c4x_t;
 
 static kc_c4x_t *c4x_init(int p)
@@ -296,17 +308,39 @@ typedef struct { // data structure for each step in kt_pipeline()
     buf_c4_t *buf;
 } stepdat_t;
 
+// Bloom filter probe hash. hash64() is a bijection on 2k bits, so for small k
+// the partition-stripped key has too few bits to address the filter; remix it
+// to 64 bits (splitmix64 finalizer, also a bijection).
+static inline uint64_t bloom_mix64(uint64_t x)
+{
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
 static void worker_for(void *data, long i, int tid) // callback for kt_for()
 {
     stepdat_t *s = (stepdat_t*)data;
     buf_c4_t *b = &s->buf[i];
-    kc_c4_t *h = s->p->h->h[i];
+    kc_c4x_t *hx = s->p->h;
+    kc_c4_t *h = hx->h[i];
+    bbf_t *bf = hx->bf ? hx->bf[i] : NULL;
 
-    int j, p = s->p->h->p;
+    int j, p = hx->p;
     for (j = 0; j < b->n; ++j) {
         khint_t k;
         int absent;
-        k = kc_c4_put(h, b->a[j]>>p<<KC_BITS, &absent);
+        uint64_t key = b->a[j]>>p<<KC_BITS;
+        if (hx->recount) { // pass 2 of --bloom: never add new k-mers
+            k = kc_c4_get(h, key);
+            if (k == kh_end(h)) continue;
+        } else {
+            // With a filter, the first sighting of a k-mer only sets its bits;
+            // it enters the table from the second sighting (or a false positive).
+            if (bf && bbf_insert(bf, bloom_mix64(b->a[j]>>p)) < bf->n_hashes) continue;
+            k = kc_c4_put(h, key, &absent);
+        }
         if ((kh_key(h, k)&KC_MAX) < KC_MAX) ++kh_key(h, k);
     }
 }
@@ -395,6 +429,153 @@ static kc_c4x_t *count_file2(const char *fn, kc_c4x_t *hh, int k, int p, int blo
     kseq_destroy(pl.ks);
     gzclose(fp);
     return pl.h;
+}
+
+// ---------------------------------------------------------------------------
+// Optional Bloom filter pre-pass for NGS k-mer counting (--bloom), after
+// yak count -b (https://github.com/lh3/yak).
+//
+// Most distinct k-mers in a read set are sequencing errors seen exactly once,
+// and they dominate the hash table's memory. Pass 1 streams the reads through
+// per-partition blocked Bloom filters and adds a k-mer to the table only from
+// its second sighting. Pass 2 zeroes the counts and re-reads the input,
+// counting only k-mers already in the table; entries created by Bloom false
+// positives end at count 1 and are dropped. Every k-mer seen at least twice
+// keeps its exact count, and k-mers seen once read as coverage 0. The filter's
+// false-positive rate affects only memory, never the counts.
+// ---------------------------------------------------------------------------
+static void c4x_bloom_init(kc_c4x_t *h, int total_shift)
+{
+    int i, n = 1 << h->p;
+    CALLOC(h->bf, n);
+    for (i = 0; i < n; ++i) h->bf[i] = bbf_init(total_shift - h->p, BLOOM_N_HASH);
+}
+
+typedef struct {
+    kc_c4x_t *h;
+    uint64_t *n_set; // per partition
+} bloom_bits_aux_t;
+
+static void worker_bloom_bits(void *data, long i, int tid)
+{
+    bloom_bits_aux_t *a = (bloom_bits_aux_t*)data;
+    a->n_set[i] = bbf_count_set_bits(a->h->bf[i]);
+}
+
+// Reports the filter's fill and estimated false-positive rate, then frees it.
+static void c4x_bloom_finish(kc_c4x_t *h, int n_thread, int total_shift)
+{
+    int i, n = 1 << h->p;
+    bloom_bits_aux_t a;
+    uint64_t n_set = 0;
+    a.h = h;
+    CALLOC(a.n_set, n);
+    kt_for(n_thread, worker_bloom_bits, &a, n);
+    for (i = 0; i < n; ++i) {
+        n_set += a.n_set[i];
+        bbf_destroy(h->bf[i]);
+    }
+    free(a.n_set);
+    free(h->bf);
+    h->bf = NULL;
+    double fill = (double)n_set / (double)(1ULL << total_shift);
+    double fpr = pow(fill, BLOOM_N_HASH);
+    fprintf(stderr, "Bloom filter: 2^%d bits (%.1f MiB), %.1f%% bits set, "
+            "est. false-positive rate %.2f%%%s\n",
+            total_shift, (double)(1ULL << (total_shift - 3)) / (1 << 20), 100.0 * fill, 100.0 * fpr,
+            fpr > 0.05 ? " (consider a larger --bloom-bits to save more memory)" : "");
+}
+
+static void worker_reset_counts(void *data, long i, int tid)
+{
+    kc_c4_t *g = ((kc_c4x_t*)data)->h[i];
+    khint_t k;
+    for (k = 0; k < kh_end(g); ++k)
+        if (kh_exist(g, k)) kh_key(g, k) &= ~(uint64_t)KC_MAX;
+}
+
+static void worker_drop_singletons(void *data, long i, int tid)
+{
+    kc_c4x_t *hx = (kc_c4x_t*)data;
+    kc_c4_t *g = hx->h[i], *ng;
+    khint_t k, n_keep = 0;
+    for (k = 0; k < kh_end(g); ++k)
+        if (kh_exist(g, k) && (kh_key(g, k) & KC_MAX) >= 2) ++n_keep;
+    if (n_keep == kh_size(g)) return;
+    // Rebuild rather than delete in place: khashl's backward-shift deletion
+    // moves entries under a running iterator.
+    ng = kc_c4_init();
+    if (n_keep > 0) kc_c4_resize(ng, n_keep + n_keep / 3 + 1); // stay under the 0.75 load limit
+    for (k = 0; k < kh_end(g); ++k) {
+        int absent;
+        if (kh_exist(g, k) && (kh_key(g, k) & KC_MAX) >= 2)
+            kc_c4_put(ng, kh_key(g, k), &absent);
+    }
+    kc_c4_destroy(g);
+    hx->h[i] = ng;
+}
+
+static uint64_t c4x_size(const kc_c4x_t *h)
+{
+    uint64_t n = 0;
+    for (int i = 0; i < 1 << h->p; ++i) n += kh_size(h->h[i]);
+    return n;
+}
+
+// Bloom filter size (log2 bits) from the input size: ~2 bits per sequenced
+// base, which keeps the false-positive rate near 1% for typical Illumina data
+// (yak recommends 2^37 bits for ~90 Gb of human reads).
+static int bloom_auto_bits(char **fns, int n_fns)
+{
+    double bases = 0;
+    for (int i = 0; i < n_fns; i++) {
+        FILE *fp = fopen(fns[i], "rb");
+        if (!fp) continue;
+        unsigned char magic[2] = {0, 0};
+        size_t got = fread(magic, 1, 2, fp);
+        fseek(fp, 0, SEEK_END);
+        long size = ftell(fp);
+        fclose(fp);
+        if (size <= 0) continue;
+        int gz = got == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+        bases += (double)size * (gz ? 3.0 : 0.5); // FASTQ: ~half the bytes are bases; gzip ~4-6x
+    }
+    int s = BLOOM_BITS_MIN;
+    while (s < BLOOM_AUTO_MAX && (double)(1ULL << s) < 2.0 * bases) s++;
+    return s;
+}
+
+// Counts the k-mers of all NGS files into one table; with bloom_shift > 0
+// uses the two-pass Bloom filter scheme above.
+static kc_c4x_t *count_ngs_files(char **fns, int n_fns, int k, int p, int block_size,
+                                 int n_thread, int bloom_shift)
+{
+    kc_c4x_t *h = c4x_init(p);
+    int n_pass = bloom_shift > 0 ? 2 : 1;
+    if (bloom_shift > 0) c4x_bloom_init(h, bloom_shift);
+    for (int pass = 1; pass <= n_pass; pass++) {
+        if (pass == 2) {
+            c4x_bloom_finish(h, n_thread, bloom_shift);
+            fprintf(stderr, "Distinct k-mers after Bloom pass 1: %" PRIu64 "\n", c4x_size(h));
+            kt_for(n_thread, worker_reset_counts, h, 1 << p);
+            h->recount = 1;
+        }
+        for (int i = 0; i < n_fns; i++) {
+            fprintf(stderr, "Counting k-mers of NGS file %d%s ......\n", i + 1,
+                    n_pass == 1 ? "" : pass == 1 ? " (Bloom pass 1/2)" : " (Bloom pass 2/2)");
+            if (!count_file2(fns[i], h, k, p, block_size, n_thread)) {
+                fprintf(stderr, "Error: cannot read NGS file '%s'\n", fns[i]);
+                exit(1);
+            }
+        }
+    }
+    if (bloom_shift > 0) {
+        h->recount = 0;
+        kt_for(n_thread, worker_drop_singletons, h, 1 << p);
+        h->no_singletons = 1;
+        fprintf(stderr, "Distinct k-mers seen at least twice: %" PRIu64 "\n", c4x_size(h));
+    }
+    return h;
 }
 
 int kmer_cov(uint64_t kmer, uint64_t mask, kc_c4x_t *h){
@@ -748,10 +929,11 @@ static void worker_hist(void *data, long i, int tid) // callback for kt_for()
 
 // Main coverage peak of a k-mer histogram: the most frequent coverage after
 // the first trough that follows the error k-mers at coverage 1-2. Returns 0
-// when no trough is found (e.g. tiny inputs).
-static int histogram_depth_peak(const uint64_t *cnt, int n)
+// when no trough is found (e.g. tiny inputs). $first is the lowest coverage
+// the histogram can hold: 2 when --bloom dropped the singletons.
+static int histogram_depth_peak(const uint64_t *cnt, int n, int first)
 {
-    int c = 1;
+    int c = first;
     while (c + 1 < n && cnt[c + 1] <= cnt[c]) c++;   // walk down the error slope
     if (c + 1 >= n || c < 2) return 0;
     int peak = c;
@@ -812,7 +994,7 @@ static int print_hist(const kc_c4x_t *h, int n_thread, const char *output_base)
 	FILE *fp = fopen(histo_fn, "w");
 	if (!fp) {
 		fprintf(stderr, "Error: Could not open histogram file %s\n", histo_fn);
-		int depth = histogram_depth_peak(cnt, (int)hist_size);
+		int depth = histogram_depth_peak(cnt, (int)hist_size, h->no_singletons ? 2 : 1);
 		free(cnt);
 		return depth;
 	}
@@ -824,7 +1006,7 @@ static int print_hist(const kc_c4x_t *h, int n_thread, const char *output_base)
 	fclose(fp);
 	fprintf(stderr, "K-mer histogram written to %s\n", histo_fn);
 
-	int depth = histogram_depth_peak(cnt, (int)hist_size);
+	int depth = histogram_depth_peak(cnt, (int)hist_size, h->no_singletons ? 2 : 1);
 	free(cnt);
 	return depth;
 }
@@ -3884,6 +4066,8 @@ int main(int argc, char *argv[])
     int assem_min_cov_set = 0; // -a given explicitly; otherwise derived from depth
     int repeat_resolve = 1;   // read-level placement of repeat / tandem variants
     int repeat_window = 0;    // 0 => use insert_size
+    int bloom_enabled = 0;    // Bloom filter singleton pre-filter for NGS k-mers
+    int bloom_bits = 0;       // log2 filter bits; 0 => size from the input
     char *output_base = NULL;
 
     ketopt_t o = KETOPT_INIT;
@@ -3896,6 +4080,8 @@ int main(int argc, char *argv[])
         { "help", ko_no_argument, 132 },
         { "no-repeat-resolve", ko_no_argument, 133 },
         { "repeat-window", ko_required_argument, 134 },
+        { "bloom", ko_no_argument, 135 },
+        { "bloom-bits", ko_required_argument, 136 },
         { 0, 0, 0 }
     };
     
@@ -3935,6 +4121,18 @@ int main(int argc, char *argv[])
         else if (c == 134) {
             repeat_window = atoi(o.arg);
         }
+        else if (c == 135) {
+            bloom_enabled = 1;
+        }
+        else if (c == 136) {
+            bloom_enabled = 1;
+            bloom_bits = atoi(o.arg);
+            if (bloom_bits < BLOOM_BITS_MIN || bloom_bits > BLOOM_BITS_MAX) {
+                fprintf(stderr, "Error: --bloom-bits must be between %d and %d\n",
+                        BLOOM_BITS_MIN, BLOOM_BITS_MAX);
+                return 1;
+            }
+        }
         else if (c == 'o') output_base = o.arg;
     }
 
@@ -3948,6 +4146,11 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    if (k < 1 || k > MAX_KMER_SIZE) {
+        fprintf(stderr, "Error: -k must be between 1 and %d (k-mers are packed into 64-bit integers)\n",
+                MAX_KMER_SIZE);
+        return 1;
+    }
     fprintf(stderr, "k-mer size: %d\n", k);
     
     // Calculate the number of files
@@ -3967,17 +4170,16 @@ int main(int argc, char *argv[])
         }
     }
     
-    fprintf(stderr, "Counting k-mers of NGS file 1  ......\n");
-    
-    kc_c4x_t *h, *hr;
-    h = count_file(argv[o.ind + 1], k, p, block_size, n_thread);
-    
-    int c_f_n = 2;
-    while(c_f_n < f_num ) {
-        fprintf(stderr, "Counting k-mers of NGS file %d ......\n", c_f_n );
-        h = count_file2(argv[o.ind + c_f_n ], h, k, p, block_size, n_thread);  
-        c_f_n = c_f_n + 1;
+    if (bloom_enabled) {
+        if (bloom_bits == 0) bloom_bits = bloom_auto_bits(&argv[o.ind + 1], f_num - 1);
+        if (min_cov < 2 || (assem_min_cov_set && assem_min_cov < 2) || backfill_min_cov_override == 1)
+            fprintf(stderr, "Warning: with --bloom, k-mers seen once in the reads have coverage 0, "
+                    "so coverage thresholds below 2 act as 2\n");
     }
+
+    kc_c4x_t *h, *hr;
+    h = count_ngs_files(&argv[o.ind + 1], f_num - 1, k, p, block_size, n_thread,
+                        bloom_enabled ? bloom_bits : 0);
 
     int kmer_depth = print_hist(h, n_thread, output_base);
 
@@ -4189,7 +4391,7 @@ void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size,
     fprintf(stderr, "       [Supporting formats: fq, fa, fq.gz, fa.gz]\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "Options:\n");
-    fprintf(stderr, "  -k INT     k-mer size [%d]\n", k);
+    fprintf(stderr, "  -k INT     k-mer size, at most %d [%d]\n", MAX_KMER_SIZE, k);
     fprintf(stderr, "  -c INT     minimal k-mer coverage for identifying variation regions [%d]\n", min_cov);
     fprintf(stderr, "  -a INT     minimal k-mer coverage for assemble-based variant calling\n");
     fprintf(stderr, "             [auto: 35%% of k-mer depth, within 3-%d; %d if depth unknown]\n",
@@ -4209,6 +4411,11 @@ void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size,
     fprintf(stderr, "                          genotype tandem arrays (skips the extra read pass)\n");
     fprintf(stderr, "  --repeat-window INT     bp around a repeat copy searched for copy-specific\n");
     fprintf(stderr, "                          k-mers [uses -l]\n");
+    fprintf(stderr, "  --bloom                 drop k-mers seen once in the reads with a Bloom filter\n");
+    fprintf(stderr, "                          before counting; less memory, one extra read pass\n");
+    fprintf(stderr, "  --bloom-bits INT        Bloom filter size 2^INT bits, %d-%d; implies --bloom\n",
+            BLOOM_BITS_MIN, BLOOM_BITS_MAX);
+    fprintf(stderr, "                          [~2 bits per input base]\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "Examples:\n");
     fprintf(stderr, "  ProGenFixer ref_genome.fa reads.fq -o results --fix\n");

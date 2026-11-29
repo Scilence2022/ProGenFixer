@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Added `--bloom` (and `--bloom-bits INT`): an optional Bloom filter pre-pass
+  that keeps k-mers seen only once in the reads out of the NGS k-mer table.
+  Counting takes two passes over the reads (as in yak `count -b`), so every
+  k-mer seen at least twice keeps its exact count and outputs are unchanged
+  at the default thresholds. On a simulated 1 Mb genome at 60x with 1% read
+  errors the table shrank from 13.2 M to 1.6 M k-mers and the counting stage
+  from 736 MB to 401 MB peak memory. The filter (`bbf.h`) is adapted from
+  [yak](https://github.com/lh3/yak)'s cache-line blocked Bloom filter, with
+  one filter per hash-table partition so counting threads need no locks.
+- `-k` above 31 is now rejected. K-mers are packed into 64-bit integers, and
+  larger values silently produced wrong counts.
+
 ## v1.2.1 - 2026-11-29
 
 - Back-fill sibling anchors: a placement through a sibling anchor is now
