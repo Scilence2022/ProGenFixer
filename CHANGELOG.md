@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## v1.2.0 - 2026-11-29
+
+- `-a` is now chosen from the k-mer histogram when not given: 35% of the
+  single-copy k-mer depth, within 3-8 (8, the former default, at k-mer depth
+  >= ~23, so normal-coverage runs are unchanged). On E. coli real reads
+  subsampled to ~15x (k-mer depth 7) this raises restored spikes from 141 to
+  290 of 300 and cuts substitution differences to the full-coverage result
+  from 189 to 19. On the simulated benchmark at 15-20x it removes most
+  outright misses (single-copy regions 8/14 -> 0/1 missed).
+- Tandem arrays are anchored on up to 8 unique k-mers per flank instead of
+  one, so reads with a sequencing error next to the array still count.
 
 - Fixed `hash64i()`, which did not invert `hash64()` for k >= 15. Back-fill
   reconstructs NGS k-mers from their hashes, so with the default k=31 it
