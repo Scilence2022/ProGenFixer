@@ -1,150 +1,224 @@
 # ProGenFixer
 
-ProGenFixer is a super-fast and accurate tool for detecting and correcting variants in prokaryotic genomes without the need for read mapping. It uses k-mer based analysis to identify variations between a reference genome and NGS data, and can automatically fix the reference genome based on the detected variants.
+ProGenFixer is a fast k-mer based tool for detecting and correcting variants
+in prokaryotic genomes without read mapping. It compares a reference genome
+against NGS reads, reports variants in VCF, and can iteratively write corrected
+reference FASTA files.
 
 ## Features
 
-- Fast variant detection without read mapping
-- Supports substitutions, insertions, and deletions
-- Automatic reference genome correction with iterative refinement
-- Multi-threaded k-mer counting for improved performance
-- Works with various input formats (FASTA, FASTQ, gzipped files)
+- Mapping-free variant detection from FASTA/FASTQ reads, including gzipped
+  inputs.
+- Supports substitutions, insertions, and deletions.
+- Iterative reference correction with `--fix`.
+- Multi-threaded k-mer counting.
+- Back-fill recovery of NGS-unique k-mers with VCF records tagged
+  `SOURCE=BACKFILL`.
+- Runnable example dataset with expected results.
+- Apptainer definition and tag-triggered release workflow for binary archives.
+
+## Quick Start
+
+Build from source and run the bundled example:
+
+```bash
+git clone https://github.com/Scilence2022/ProGenFixer.git
+cd ProGenFixer
+make
+bash examples/minimal/run_example.sh
+```
+
+The example checks itself against expected outputs. A successful run prints:
+
+```text
+Example run completed successfully.
+```
+
+The expected VCF record is:
+
+```text
+ref	3	.	A	AGG	.	PASS	KMER_COV=5;VARTYPE=INS;SOURCE=BACKFILL
+```
+
+See [examples/minimal/README.md](examples/minimal/README.md) for the full case
+description and [docs/EXPECTED_RESULTS.md](docs/EXPECTED_RESULTS.md) for output
+interpretation guidelines.
 
 ## Installation
 
-### Prerequisites
+### Build From Source
 
-- GCC compiler (version 5.0 or higher recommended)
-- zlib development libraries
-- Make
+Prerequisites:
 
-### Compilation
+- C compiler such as GCC or Clang
+- zlib development library
+- `make`
 
-1. Clone the repository:
-   ```
-   git clone https://github.com/Scilence2022/ProGenFixer.git
-   cd ProGenFixer
-   ```
+Build:
 
-2. Compile the program:
-   ```
-   make
-   ```
+```bash
+make
+```
 
-This will create the `ProGenFixer` executable in the current directory.
+Install to a user-controlled prefix:
+
+```bash
+make install PREFIX="$HOME/.local"
+```
+
+Then ensure `$HOME/.local/bin` is on `PATH`.
+
+### Release Binaries
+
+The repository includes a GitHub Actions release workflow that builds Linux and
+macOS archives when a `v*` tag is pushed. After a release is published, users
+can download `ProGenFixer-<tag>-<platform>.tar.gz` and the matching `.sha256`
+file from GitHub Releases.
+
+Release maintainers should follow [docs/RELEASE.md](docs/RELEASE.md).
+
+### Apptainer
+
+Build a container image from the repository root:
+
+```bash
+apptainer build progenfixer_v1.1.0.sif containers/Apptainer.def
+```
+
+Run:
+
+```bash
+apptainer run progenfixer_v1.1.0.sif --help
+```
+
+See [containers/README.md](containers/README.md) for a containerized example
+run.
 
 ## Usage
 
-### Basic Usage
-
-```
-ProGenFixer [options] Reference NGS_files
+```bash
+./ProGenFixer [options] Reference NGS_files -o output_prefix
 ```
 
-Where:
-- `Reference` is the path to your reference genome in FASTA format
-- `NGS_files` are one or more NGS data files (FASTQ/FASTA, can be gzipped)
-- Output VCF files are specified by the `-o` option
+Arguments:
 
-### Options
+- `Reference`: reference genome in FASTA format.
+- `NGS_files`: one or more FASTA/FASTQ read files, optionally gzipped.
+- `-o output_prefix`: base path for output files.
 
-- `-k INT` : k-mer size (default: 31)
-- `-c INT` : minimal reference k-mer coverage that opens a candidate variation region (default: 3)
-- `-a INT` : minimal k-mer coverage for variant calling and region-closing anchors (default: 8)
-- `-m INT` : maximal k-mer coverage for assemble-based variant calling [0, 0=no limit]
-- `-l INT` : maximal assembly length for variant calling (default: 1000)
-- `-t INT` : number of threads for k-mer counting (default: 3)
-- `-o STR` : base name for output files (required)
-- `-n INT` : number of correction iterations (default: 3)
-- `--fix [FILE]` : Correct reference genome using detected variants (default output: fixed_reference.fna)
+Options:
 
-### Examples
+| Option | Description | Default |
+| --- | --- | --- |
+| `-k INT` | K-mer size. | `31` |
+| `-c INT` | Minimal reference k-mer coverage that opens a candidate variation region. | `3` |
+| `-a INT` | Minimal k-mer coverage for variant calling and region-closing anchors. | `8` |
+| `-m INT` | Maximal k-mer coverage for assembly-based variant calling; `0` means no limit. | `0` |
+| `-l INT` | Maximal assembly length. | `1000` |
+| `-t INT` | Number of k-mer counting threads. | `3` |
+| `-n INT` | Number of correction iterations. | `3` |
+| `-o STR` | Base name for output files. | required |
+| `--fix` | Apply detected variants and write corrected FASTA files. | off |
+| `--no-backfill` | Disable back-fill of NGS-unique k-mers. | off |
+| `--backfill-len INT` | Maximum extension length per side for back-fill. | uses `-l` |
+| `--backfill-min-cov INT` | Minimum NGS k-mer coverage for back-fill. | uses `-a` |
+| `-h`, `--help` | Show help. | |
 
-1. Basic variant detection:
-   ```
-   ProGenFixer -o output ref_genome.fa reads.fq
-   ```
+## Run Examples
 
-2. Using paired-end reads:
-   ```
-   ProGenFixer -o output ref_genome.fa reads1.fq reads2.fq
-   ```
+Variant detection only:
 
-3. Using multiple read files:
-   ```
-   ProGenFixer -o output ref_genome.fa reads1.fq reads2.fq reads3.fq
-   ```
+```bash
+./ProGenFixer ref_genome.fa reads.fq -o results/progenfixer
+```
 
-4. Fixing the reference genome:
-   ```
-   ProGenFixer -o output --fix ref_genome.fa reads.fq
-   ```
+Paired-end or multiple read files:
 
-5. Fixing the reference genome with a custom output file:
-   ```
-   ProGenFixer -o output --fix=corrected_genome.fa ref_genome.fa reads.fq
-   ```
+```bash
+./ProGenFixer ref_genome.fa reads_1.fq.gz reads_2.fq.gz -o results/progenfixer
+```
 
-6. Using multiple correction iterations:
-   ```
-   ProGenFixer -o output -n 3 --fix ref_genome.fa reads.fq
-   ```
+Iterative correction:
+
+```bash
+./ProGenFixer ref_genome.fa reads_1.fq.gz reads_2.fq.gz \
+    -o results/progenfixer \
+    -n 3 --fix
+```
+
+Lower thresholds for low-depth data after inspecting the histogram:
+
+```bash
+./ProGenFixer ref_genome.fa reads.fq.gz \
+    -o results/progenfixer \
+    -c 2 -a 5 --backfill-min-cov 5 --fix
+```
 
 ## Output Files
 
-ProGenFixer generates multiple output files:
+For `-o results/progenfixer`, the main outputs are:
 
-1. VCF files for each iteration: `<output_base>.iter<N>.vcf`
-2. Corrected reference files for each iteration: `<output_base>.iter<N>.fasta`
-3. Final corrected reference genome after all iterations
+| File | Description |
+| --- | --- |
+| `results/progenfixer.histo` | Read k-mer coverage histogram. |
+| `results/progenfixer.iterN.vcf` | VCF calls for iteration `N`. |
+| `results/progenfixer.iterN.fasta` | Corrected reference after iteration `N`, written when `--fix` is enabled and variants are found. |
+| `results/progenfixer.low_quality_zones` | Regions with low reference k-mer support. |
+| `results/progenfixer.iterN.novel.tsv` | Back-fill paths anchored to the reference. |
+| `results/progenfixer.iterN.contamination.tsv` | NGS-unique k-mers that could not be anchored. |
 
-Where `<output_base>` is the value specified with `-o` option, and `<N>` is the iteration number.
+The final corrected genome is the last generated `*.iterN.fasta`. If no
+variants are found with `--fix`, the original reference remains unchanged.
 
 ## VCF Format
 
-ProGenFixer outputs variants in VCF format (VCFv4.5 compatible). The VCF files include the following header information:
+ProGenFixer writes VCFv4.5-compatible files with these metadata fields:
 
-```
+```text
 ##fileformat=VCFv4.5
-##ProGenFixerVersion=v1.1
-##ProGenFixerCommand=[command line used]
+##ProGenFixerVersion=v1.1.0
 ##INFO=<ID=KMER_COV,Number=1,Type=Integer,Description="K-mer coverage of the variant path">
 ##INFO=<ID=VARTYPE,Number=1,Type=String,Description="Variant type (INS, DEL, SUB)">
+##INFO=<ID=SOURCE,Number=1,Type=String,Description="Origin of the variant call: VARCALL or BACKFILL">
 ```
 
-The VCF records contain the standard columns:
+The `INFO` column includes:
 
-1. CHROM: Chromosome/contig name
-2. POS: Position in the reference (1-based)
-3. ID: Variant identifier (always "." in current implementation)
-4. REF: Reference allele
-5. ALT: Alternative allele
-6. QUAL: Quality score (always "." in current implementation)
-7. FILTER: Filter status (always "PASS" in current implementation)
-8. INFO: Additional information in the format `KMER_COV=<value>;VARTYPE=<type>`
+- `KMER_COV`: k-mer coverage supporting the variant path.
+- `VARTYPE`: `SUB`, `INS`, or `DEL`.
+- `SOURCE`: `VARCALL` for reference-anchored assembly calls or `BACKFILL` for
+  NGS-unique k-mer recovery.
 
-Where `<type>` is one of:
-- SUB: Substitution
-- INS: Insertion
-- DEL: Deletion
+## Testing
+
+Run all regression tests:
+
+```bash
+make test
+```
+
+The test suite covers variation application, back-fill VCF emission, low
+coverage region detection, and the bundled example dataset.
 
 ## How It Works
 
-ProGenFixer uses a k-mer based approach to identify variants:
+1. Builds a k-mer database from the NGS reads.
+2. Counts reference k-mers and identifies low-support candidate regions.
+3. Assembles local variant paths and writes VCF records.
+4. Optionally back-fills NGS-unique k-mers that can be anchored on both sides.
+5. Optionally applies variants to produce corrected FASTA files for iterative
+   refinement.
 
-1. It builds a k-mer database from the NGS reads
-2. It analyzes the reference genome to find regions where k-mer coverage drops
-3. It identifies the specific variants by comparing k-mer patterns
-4. It applies these variants to create a corrected reference genome
-5. It can perform multiple iterations of correction to refine the results
-
-This approach is particularly effective for prokaryotic genomes, which are typically haploid and have less complex variation patterns than eukaryotic genomes.
+This approach is designed for haploid prokaryotic genomes with relatively
+simple variation patterns.
 
 ## Limitations
 
-- Designed primarily for haploid genomes
-- May not detect complex structural variations
-- Performance depends on the chosen k-mer size and coverage thresholds
+- Designed primarily for haploid prokaryotic genomes.
+- Complex structural variants may require additional validation.
+- Parameter choices should be guided by read depth and the `*.histo` file.
+- High contamination or mixed samples can increase unanchored entries in
+  `*.contamination.tsv`.
 
 ## Web Platform
 
@@ -158,14 +232,9 @@ Song, L., Wang, M., Liao, X., Wu, J., Shi, Z., Wang, R., Li, H., Liu, L., He, B.
 
 ## License
 
-ProGenFixer is licensed under the GNU General Public License v3.0 (GPL-3.0).
-
-This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
-
-This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
+ProGenFixer is licensed under the GNU General Public License v3.0 or later.
+See [LICENSE](LICENSE).
 
 ## Contact
 
-For questions or support, please contact Lifu Song at songlf@tib.cas.cn
+For questions or support, please contact Lifu Song at songlf@tib.cas.cn.

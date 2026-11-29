@@ -1,0 +1,39 @@
+Bootstrap: docker
+From: debian:bookworm-slim
+
+%labels
+    Author Lifu Song
+    Description ProGenFixer v1.1.0
+
+%files
+    Makefile /opt/ProGenFixer/Makefile
+    ProGenFixer.c /opt/ProGenFixer/ProGenFixer.c
+    kthread.c /opt/ProGenFixer/kthread.c
+    kthread.h /opt/ProGenFixer/kthread.h
+    ketopt.h /opt/ProGenFixer/ketopt.h
+    kseq.h /opt/ProGenFixer/kseq.h
+    khashl.h /opt/ProGenFixer/khashl.h
+    README.md /opt/ProGenFixer/README.md
+    LICENSE /opt/ProGenFixer/LICENSE
+    examples/minimal/README.md /opt/ProGenFixer/examples/minimal/README.md
+    examples/minimal/ref.fa /opt/ProGenFixer/examples/minimal/ref.fa
+    examples/minimal/reads.fa /opt/ProGenFixer/examples/minimal/reads.fa
+    examples/minimal/run_example.sh /opt/ProGenFixer/examples/minimal/run_example.sh
+    examples/minimal/expected /opt/ProGenFixer/examples/minimal/expected
+
+%post
+    apt-get update
+    apt-get install -y --no-install-recommends build-essential zlib1g-dev ca-certificates
+    cd /opt/ProGenFixer
+    make clean all
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+
+%environment
+    export PATH=/opt/ProGenFixer:$PATH
+
+%runscript
+    exec /opt/ProGenFixer/ProGenFixer "$@"
+
+%test
+    /opt/ProGenFixer/ProGenFixer --help >/dev/null
