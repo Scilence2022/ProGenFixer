@@ -87,13 +87,13 @@ Release maintainers should follow [docs/RELEASE.md](docs/RELEASE.md).
 Build a container image from the repository root:
 
 ```bash
-apptainer build progenfixer_v1.2.0.sif containers/Apptainer.def
+apptainer build progenfixer_v1.2.1.sif containers/Apptainer.def
 ```
 
 Run:
 
 ```bash
-apptainer run progenfixer_v1.2.0.sif --help
+apptainer run progenfixer_v1.2.1.sif --help
 ```
 
 See [containers/README.md](containers/README.md) for a containerized example
@@ -187,7 +187,7 @@ ProGenFixer writes VCFv4.5-compatible files with these metadata fields:
 
 ```text
 ##fileformat=VCFv4.5
-##ProGenFixerVersion=v1.2.0
+##ProGenFixerVersion=v1.2.1
 ##INFO=<ID=KMER_COV,Number=1,Type=Integer,Description="K-mer coverage of the variant path">
 ##INFO=<ID=VARTYPE,Number=1,Type=String,Description="Variant type (INS, DEL, SUB)">
 ##INFO=<ID=SOURCE,Number=1,Type=String,Description="Origin of the variant call: VARCALL, BACKFILL, REPEAT or TANDEM">

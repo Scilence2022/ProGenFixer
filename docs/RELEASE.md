@@ -8,7 +8,7 @@ Keep commit messages, PR text, and merge messages in English.
 1. Create a release branch, for example:
 
    ```bash
-   git switch -c codex/release-v1.2.0
+   git switch -c codex/release-v1.2.1
    ```
 
 2. Confirm the version displayed by the program:
@@ -36,8 +36,8 @@ After the release PR is merged:
 ```bash
 git switch main
 git pull --ff-only
-git tag -a v1.2.0 -m "Release v1.2.0"
-git push origin v1.2.0
+git tag -a v1.2.1 -m "Release v1.2.1"
+git push origin v1.2.1
 ```
 
 Pushing a `v*` tag triggers `.github/workflows/release.yml`. The workflow

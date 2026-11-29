@@ -16,7 +16,7 @@
 #include "kseq.h" // FASTA/Q parser
 KSEQ_INIT(gzFile, gzread)
 
-#define PROGENFIXER_VERSION "v1.2.0"
+#define PROGENFIXER_VERSION "v1.2.1"
 
 // Forward declaration to avoid implicit declaration warning for usage()
 void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size, float error_rate, int max_assem_cov);
@@ -2480,6 +2480,58 @@ static int contig_kmer_at(const ref_pos_ctx_t *ctx, int cidx, int64_t pos, int k
     return 1;
 }
 
+// Reverse complement of an ACGT string into a new buffer.
+static char *revcomp_dup(const char *s)
+{
+    int n = (int)strlen(s);
+    char *r = pgf_strndup(s, (size_t)n);
+    acgt_revcomp_inplace((unsigned char *)r, n);
+    return r;
+}
+
+// Changed sequence of a normalised allele pair: for a substitution the alt
+// allele; for an indel the bases after the shared anchor base of the longer
+// allele.
+static const char *allele_core(const bf_locus_t *l, int *len)
+{
+    if (l->r_len == l->a_len) { *len = l->a_len; return l->alt; }
+    const char *longer = l->a_len > l->r_len ? l->alt : l->ref;
+    int n = l->a_len > l->r_len ? l->a_len : l->r_len;
+    int m = l->a_len > l->r_len ? l->r_len : l->a_len;
+    *len = n - m;
+    return longer + m;
+}
+
+// True when two placements describe the same allele. A repeat copy on the
+// reverse strand carries the allele reverse-complemented in reference
+// coordinates, and left-normalisation can rotate an indel's sequence within
+// a repeat, so substitutions are compared directly or reverse-complemented
+// and indels by type, length and the (rotated) reverse complement of the
+// changed sequence.
+static int same_allele_any_strand(const bf_locus_t *a, const bf_locus_t *b)
+{
+    if (strcmp(a->ref, b->ref) == 0 && strcmp(a->alt, b->alt) == 0) return 1;
+    if (a->r_len != b->r_len || a->a_len != b->a_len) return 0;
+    if (a->r_len == a->a_len) {
+        char *rr = revcomp_dup(b->ref), *ra = revcomp_dup(b->alt);
+        int same = strcmp(a->ref, rr) == 0 && strcmp(a->alt, ra) == 0;
+        free(rr); free(ra);
+        return same;
+    }
+    if ((a->a_len > a->r_len) != (b->a_len > b->r_len)) return 0;
+    int la = 0, lb = 0;
+    const char *ca = allele_core(a, &la), *cb = allele_core(b, &lb);
+    if (la != lb || la <= 0) return 0;
+    char *rc = pgf_strndup(cb, (size_t)lb);
+    acgt_revcomp_inplace((unsigned char *)rc, lb);
+    char *dbl = NULL;
+    MALLOC(dbl, 2 * la + 1);
+    memcpy(dbl, ca, (size_t)la); memcpy(dbl + la, ca, (size_t)la); dbl[2 * la] = '\0';
+    int same = strstr(dbl, rc) != NULL;   // rotation of the reverse complement
+    free(rc); free(dbl);
+    return same;
+}
+
 static int locus_same(const bf_locus_t *a, const bf_locus_t *b)
 {
     return a->cidx == b->cidx && a->vcf_pos == b->vcf_pos &&
@@ -2699,8 +2751,7 @@ static int backfill_place_path(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx
                     if (li > 0 || ri > 0) {
                         int same_allele = 0;
                         for (int c = 0; c < n_primary && !same_allele; c++)
-                            same_allele = strcmp(cand[c].ref, loc.ref) == 0 &&
-                                          strcmp(cand[c].alt, loc.alt) == 0;
+                            same_allele = same_allele_any_strand(&cand[c], &loc);
                         if (!same_allele) { bf_locus_free(&loc); continue; }
                     }
                     int dup = 0;
