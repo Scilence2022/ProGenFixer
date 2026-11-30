@@ -87,13 +87,13 @@ Release maintainers should follow [docs/RELEASE.md](docs/RELEASE.md).
 Build a container image from the repository root:
 
 ```bash
-apptainer build progenfixer_v1.2.1.sif containers/Apptainer.def
+apptainer build progenfixer_v1.3.0.sif containers/Apptainer.def
 ```
 
 Run:
 
 ```bash
-apptainer run progenfixer_v1.2.1.sif --help
+apptainer run progenfixer_v1.3.0.sif --help
 ```
 
 See [containers/README.md](containers/README.md) for a containerized example
@@ -185,7 +185,12 @@ same input; `--bloom` recovers much of it. On the simulated repeat benchmark
 (300 kb, 40x, 150 bp paired-end reads) recovery was 69/78 at k = 31, 68/78 at
 k = 41 and 65/78 at k = 63, with no false PASS records. With single-end reads
 at k ≥ 51, one call per run was a path through a diverged paralog copy, so
-prefer paired-end reads for long k.
+prefer paired-end reads for long k. On simulated variants in the repeats of
+the *E. coli* K-12 chromosome (40x and 20x, paired-end), k = 41–63 corrected a
+few more variants close to copy-specific sequence but produced 17 false PASS
+records in 12 runs (none at k = 31), and with 75 bp reads k = 63 leaves too few
+k-mers per read. k = 31 is therefore the recommended default; use longer k
+only with long, deep reads and check the calls.
 
 ### Lower Memory With `--bloom`
 
@@ -213,7 +218,11 @@ The log reports the filter's fill and estimated false-positive rate. A high
 rate only reduces the memory saved; it never changes counts. On a simulated
 1 Mb genome at 60x with a 1% read error rate, `--bloom` cut the distinct
 k-mers in the table from 13.2 M to 1.6 M and the peak memory of the counting
-stage from 736 MB to 401 MB, with a 16 MiB filter.
+stage from 736 MB to 401 MB, with a 16 MiB filter. On two real bacterial read
+sets of 0.33 and 0.39 Gb it lowered the peak memory of the whole run by 40–43%
+(k = 31) with identical output; on a smaller read set (0.11 Gb of 75 bp reads)
+the filter cost more than it saved, so `--bloom` pays off mainly for large
+inputs.
 
 ## Output Files
 
@@ -238,7 +247,7 @@ ProGenFixer writes VCFv4.5-compatible files with these metadata fields:
 
 ```text
 ##fileformat=VCFv4.5
-##ProGenFixerVersion=v1.2.1
+##ProGenFixerVersion=v1.3.0
 ##INFO=<ID=KMER_COV,Number=1,Type=Integer,Description="K-mer coverage of the variant path">
 ##INFO=<ID=VARTYPE,Number=1,Type=String,Description="Variant type (INS, DEL, SUB)">
 ##INFO=<ID=SOURCE,Number=1,Type=String,Description="Origin of the variant call: VARCALL, BACKFILL, REPEAT or TANDEM">
