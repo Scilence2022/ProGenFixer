@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.3.1 - 2026-11-30
 
 - Repeat safeguards for long k-mers. On variants simulated in the repeats of
   the E. coli K-12 chromosome, k = 41–63 gave 17 false PASS records and 14

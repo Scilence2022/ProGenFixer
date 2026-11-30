@@ -3,7 +3,7 @@ From: debian:bookworm-slim
 
 %labels
     Author Lifu Song
-    Description ProGenFixer v1.3.0
+    Description ProGenFixer v1.3.1
 
 %files
     Makefile /opt/ProGenFixer/Makefile

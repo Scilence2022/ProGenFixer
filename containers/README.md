@@ -6,13 +6,13 @@ users cannot or do not want to compile directly on the host.
 Build the image from the repository root:
 
 ```bash
-apptainer build progenfixer_v1.3.0.sif containers/Apptainer.def
+apptainer build progenfixer_v1.3.1.sif containers/Apptainer.def
 ```
 
 Run help:
 
 ```bash
-apptainer run progenfixer_v1.3.0.sif --help
+apptainer run progenfixer_v1.3.1.sif --help
 ```
 
 Run the bundled example through the container:
@@ -21,7 +21,7 @@ Run the bundled example through the container:
 mkdir -p examples/minimal/container_output
 apptainer run \
     --bind "$PWD:/work" \
-    progenfixer_v1.3.0.sif \
+    progenfixer_v1.3.1.sif \
     -k 3 -c 3 -a 5 -n 1 --fix \
     -o /work/examples/minimal/container_output/progenfixer_example \
     /work/examples/minimal/ref.fa \
