@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.3.0 - 2026-11-30
 
 - Added `--bloom` (and `--bloom-bits INT`): an optional Bloom filter pre-pass
   that keeps k-mers seen only once in the reads out of the NGS k-mer table.
@@ -19,7 +19,12 @@
   invertible hash: `hash64()`'s shift pattern would leave the partition and
   bucket bits blind to the first ~30 bases of a long k-mer. On the
   simulated repeat benchmark (40x, paired-end) k = 41 and 63 recover 68/78
-  and 65/78 variants with no false PASS records (69/78 at k = 31).
+  and 65/78 variants with no false PASS records (69/78 at k = 31). On variants
+  simulated in the repeats of the E. coli K-12 chromosome, k = 41–63 produced
+  17 false PASS records in 12 runs (none at k = 31); k = 31 stays the default.
+- On three real bacterial datasets, `--bloom` gave output identical to runs
+  without it; it lowered peak memory by 40–43% for the two larger read sets
+  (0.33 and 0.39 Gb) and raised it by 7% for a 0.11 Gb read set.
 
 ## v1.2.1 - 2026-11-29
 

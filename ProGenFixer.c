@@ -62,7 +62,7 @@ static inline uint64_t km_fold64(km_t x)
 #endif
 }
 
-#define PROGENFIXER_VERSION "v1.2.1"
+#define PROGENFIXER_VERSION "v1.3.0"
 
 // Forward declaration to avoid implicit declaration warning for usage()
 static void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size, float error_rate, int max_assem_cov);
