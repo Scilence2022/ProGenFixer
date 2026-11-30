@@ -16,15 +16,67 @@
 #include "kseq.h" // FASTA/Q parser
 KSEQ_INIT(gzFile, gzread)
 
+// ---------------------------------------------------------------------------
+// K-mer integer type. A k-mer is packed 2 bits per base, so a 64-bit integer
+// holds k <= 31 and a 128-bit one k <= 63. The Makefile compiles this file
+// twice: PGF_KMER_BITS=64 (the real main) and PGF_KMER_BITS=128 (entry point
+// pgf_main_k128). main() hands any 31 < k <= 63 run to the 128-bit copy, so
+// the default k keeps 64-bit speed and memory.
+// ---------------------------------------------------------------------------
+#ifndef PGF_KMER_BITS
+#define PGF_KMER_BITS 64
+#endif
+#ifndef PGF_ENTRY
+#define PGF_ENTRY main
+#endif
+#if PGF_KMER_BITS == 128
+#ifndef __SIZEOF_INT128__
+#error "PGF_KMER_BITS=128 needs a compiler with unsigned __int128"
+#endif
+typedef unsigned __int128 km_t;
+#define MAX_KMER_SIZE 63
+#elif PGF_KMER_BITS == 64
+typedef uint64_t km_t;
+#define MAX_KMER_SIZE 31
+#else
+#error "PGF_KMER_BITS must be 64 or 128"
+#endif
+// Largest -k this binary accepts (k > MAX_KMER_SIZE is handed over to the
+// 128-bit copy when it is linked in).
+#if defined(PGF_DISPATCH) && PGF_KMER_BITS == 64
+#define PGF_MAX_K 63
+int pgf_main_k128(int argc, char *argv[]);
+#else
+#define PGF_MAX_K MAX_KMER_SIZE
+#endif
+
+static inline km_t km_mask(int k) { return ((km_t)1 << (2 * k)) - 1; }
+
+// 64 bits summarising a k-mer, for hash functions that take 64-bit input.
+static inline uint64_t km_fold64(km_t x)
+{
+#if PGF_KMER_BITS == 128
+    return (uint64_t)x ^ (uint64_t)(x >> 64);
+#else
+    return x;
+#endif
+}
+
 #define PROGENFIXER_VERSION "v1.2.1"
 
 // Forward declaration to avoid implicit declaration warning for usage()
-void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size, float error_rate, int max_assem_cov);
+static void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size, float error_rate, int max_assem_cov);
 #include "khashl.h" // hash table
 #define KC_BITS 12
 #define KC_MAX ((1<<KC_BITS) - 1)
 #define kc_c4_eq(a, b) ((a)>>KC_BITS == (b)>>KC_BITS) // lower 10 bits for counts; higher bits for k-mer
-#define kc_c4_hash(a) ((a)>>KC_BITS)
+#define kc_c4_hash(a) ((khint_t)((a)>>KC_BITS))
+
+#include "bbf.h" // blocked Bloom filter (optional singleton pre-filter, --bloom)
+#define BLOOM_N_HASH     4   // probes per k-mer
+#define BLOOM_BITS_MIN   (KC_BITS + BBF_BLK_SHIFT) // one 512-bit block per partition
+#define BLOOM_BITS_MAX   40  // 128 GiB
+#define BLOOM_AUTO_MAX   36  // 8 GiB: cap for the size chosen from the input
 
 #define Max_Path_Num 1000
 //#define Max_Path_Len 1000
@@ -51,22 +103,27 @@ void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size,
     do {} while (0)
 #endif
 
-KHASHL_SET_INIT(, kc_c4_t, kc_c4, uint64_t, kc_c4_hash, kc_c4_eq)
+KHASHL_SET_INIT(KH_LOCAL, kc_c4_t, kc_c4, km_t, kc_c4_hash, kc_c4_eq)
 
 // Simple uint64 hash set for tracking NGS k-mers already consumed by variant
 // paths or back-fill paths. Canonical k-mers (min of forward/reverse) are
 // stored. Uses a multiplicative hash over the full 64-bit key.
-#define u64_hashfn(x) ((khint_t)(((x) ^ ((x) >> 32)) * 2654435769u))
+static inline khint_t km_khash(km_t key)
+{
+    uint64_t x = km_fold64(key);
+    return (khint_t)((x ^ (x >> 32)) * 2654435769u);
+}
+#define u64_hashfn(x) km_khash(x)
 #define u64_equalfn(a, b) ((a) == (b))
-KHASHL_SET_INIT(, u64set_t, u64set, uint64_t, u64_hashfn, u64_equalfn)
+KHASHL_SET_INIT(KH_LOCAL, u64set_t, u64set, km_t, u64_hashfn, u64_equalfn)
 
-static inline int u64set_contains(u64set_t *s, uint64_t key) {
+static inline int u64set_contains(u64set_t *s, km_t key) {
     if (s == NULL) return 0;
     khint_t it = u64set_get(s, key);
     return it != kh_end(s);
 }
 
-static inline void u64set_add(u64set_t *s, uint64_t key) {
+static inline void u64set_add(u64set_t *s, km_t key) {
     if (s == NULL) return;
     int absent;
     u64set_put(s, key, &absent);
@@ -93,7 +150,7 @@ static inline void u64set_add(u64set_t *s, uint64_t key) {
 // ---------------------------------------------------------------------------
 #define u64map_hashfn(x) u64_hashfn(x)
 #define u64map_equalfn(a, b) u64_equalfn(a, b)
-KHASHL_MAP_INIT(, u64map_t, u64map, uint64_t, uint64_t, u64map_hashfn, u64map_equalfn)
+KHASHL_MAP_INIT(KH_LOCAL, u64map_t, u64map, km_t, uint64_t, u64map_hashfn, u64map_equalfn)
 
 #define REFPOS_AMBIG_BIT   (1ULL << 63)
 #define REFPOS_STRAND_BIT  (1ULL << 32)
@@ -115,7 +172,7 @@ static inline void refpos_decode(uint64_t v, int *contig_idx, uint32_t *pos, int
 
 // Insert the first occurrence of a canonical k-mer, or mark an existing
 // entry as ambiguous if the canonical k-mer is encountered again.
-static inline void u64map_refpos_upsert(u64map_t *m, uint64_t can, uint64_t packed) {
+static inline void u64map_refpos_upsert(u64map_t *m, km_t can, uint64_t packed) {
     if (m == NULL) return;
     int absent;
     khint_t it = u64map_put(m, can, &absent);
@@ -139,7 +196,7 @@ static inline void u64map_refpos_upsert(u64map_t *m, uint64_t can, uint64_t pack
     if ((ptr) == NULL) { fprintf(stderr, "Error: realloc failed at %s:%d\n", __FILE__, __LINE__); exit(1); } \
 } while (0)
 
-const unsigned char seq_nt4_table[256] = { // translate ACGT to 0123
+static const unsigned char seq_nt4_table[256] = { // translate ACGT to 0123
         0, 1, 2, 3,  4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4,
         4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4,
         4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4,
@@ -156,11 +213,11 @@ const unsigned char seq_nt4_table[256] = { // translate ACGT to 0123
         4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4
 };
 
-const unsigned char nt4_seq_table[4] = { // translate 0123 to ACGT
+static const unsigned char nt4_seq_table[4] = { // translate 0123 to ACGT
         'A', 'C', 'G', 'T'};
 
 
-static inline uint64_t hash64(uint64_t key, uint64_t mask) // invertible integer hash function
+static inline uint64_t __attribute__((unused)) hash64(uint64_t key, uint64_t mask) // invertible integer hash function
 {
     key = (~key + (key << 21)) & mask; // key = (key << 21) - key - 1;
     key = key ^ key >> 24;
@@ -196,7 +253,47 @@ static inline uint64_t __attribute__((unused)) hash64i(uint64_t key, uint64_t ma
 }
 
 
-unsigned char* uint64_acgt(uint64_t key, unsigned char* seq, unsigned char km_len){ //decode uint_64_t kmer  to actg
+// Invertible hash of a k-mer within its 2k bits; the table stores it and
+// back-fill inverts it to recover NGS k-mers.
+#if PGF_KMER_BITS == 128
+// hash64()'s shifts are tuned for 64 bits: on 2k <= 126 bits its low bits,
+// which pick the partition and bucket, would ignore the first ~30 bases.
+// Use xorshift-by-half / odd-multiply rounds instead (murmur3 fmix style).
+// x ^= x >> s with 2s >= 2k is its own inverse, and the multipliers are
+// inverted mod 2^128.
+#define KM_C1     (((km_t)0x9e3779b97f4a7c15ULL << 64) | 0xf39cc0605cedc835ULL)
+#define KM_C2     (((km_t)0xc2b2ae3d27d4eb4fULL << 64) | 0x165667b19e3779f9ULL)
+#define KM_C1_INV (((km_t)0x28969101c2282353ULL << 64) | 0x2f07eb1a988d4a1dULL)
+#define KM_C2_INV (((km_t)0xad6cb8b6e8b0354aULL << 64) | 0xe9e9f4c41d6df849ULL)
+static inline int km_half_bits(km_t mask) // k, for mask = 2^(2k) - 1
+{
+    uint64_t hi = (uint64_t)(mask >> 64), lo = (uint64_t)mask;
+    int n = hi ? 128 - __builtin_clzll(hi) : (lo ? 64 - __builtin_clzll(lo) : 0);
+    return (n + 1) / 2;
+}
+static inline km_t km_hash(km_t key, km_t mask)
+{
+    int s = km_half_bits(mask);
+    key &= mask;
+    key ^= key >> s; key = (key * KM_C1) & mask;
+    key ^= key >> s; key = (key * KM_C2) & mask;
+    key ^= key >> s;
+    return key;
+}
+static inline km_t km_hash_inv(km_t key, km_t mask)
+{
+    int s = km_half_bits(mask);
+    key ^= key >> s; key = (key * KM_C2_INV) & mask;
+    key ^= key >> s; key = (key * KM_C1_INV) & mask;
+    key ^= key >> s;
+    return key;
+}
+#else
+static inline km_t km_hash(km_t key, km_t mask) { return hash64(key, mask); }
+static inline km_t km_hash_inv(km_t key, km_t mask) { return hash64i(key, mask); }
+#endif
+
+static unsigned char* uint64_acgt(km_t key, unsigned char* seq, unsigned char km_len){ //decode uint_64_t kmer  to actg
     int p = km_len-1;
     //MALLOC(seq, km_len+1);
     //seq[km_len+1] = '\0';
@@ -213,8 +310,8 @@ unsigned char* uint64_acgt(uint64_t key, unsigned char* seq, unsigned char km_le
 // uint8_actg, actg_uint8, actg_intseq, intseq_actg
 // Note: hash64i is the inverse of hash64, kept for potential future use
 
-uint64_t comp_rev(uint64_t x, unsigned char km_len){
-    uint64_t y=0;
+static km_t comp_rev(km_t x, unsigned char km_len){
+    km_t y=0;
     int i, c;
     for(i=0;i<km_len;i++){
         y = y << 2;
@@ -226,14 +323,19 @@ uint64_t comp_rev(uint64_t x, unsigned char km_len){
 }
 
 
-uint64_t min_hash_key(uint64_t x, unsigned char km_len){
-    uint64_t y = comp_rev(x, km_len);
+static km_t min_hash_key(km_t x, unsigned char km_len){
+    km_t y = comp_rev(x, km_len);
     return (x < y) ? x:y;
 }
 
 typedef struct {
     int p; // suffix length; at least 8
     kc_c4_t **h; // 1<<p hash tables
+    // Optional Bloom filter pre-pass (--bloom). Each partition h[i] gets its
+    // own filter bf[i], so kt_for() workers stay lock-free.
+    bbf_t **bf;        // NULL: no filter; otherwise 1<<p filters
+    int recount;       // 1: only count k-mers already in the table (pass 2)
+    int no_singletons; // 1: k-mers seen once were dropped from the table
 } kc_c4x_t;
 
 static kc_c4x_t *c4x_init(int p)
@@ -250,11 +352,11 @@ static kc_c4x_t *c4x_init(int p)
 
 typedef struct {
     int n, m;
-    uint64_t *a;
+    km_t *a;
 } buf_c4_t;
 
 
-static inline void c4x_insert_buf(buf_c4_t *buf, int p, uint64_t y) // insert a k-mer $y to a linear buffer
+static inline void c4x_insert_buf(buf_c4_t *buf, int p, km_t y) // insert a k-mer $y to a linear buffer
 {
     int pre = y & ((1<<p) - 1);
     buf_c4_t *b = &buf[pre];
@@ -268,15 +370,15 @@ static inline void c4x_insert_buf(buf_c4_t *buf, int p, uint64_t y) // insert a 
 static void count_seq_buf(buf_c4_t *buf, int k, int p, int len, const char *seq) // insert k-mers in $seq to linear buffer $buf
 {
     int i, l;
-    uint64_t x[2], mask = (1ULL<<k*2) - 1, shift = (k - 1) * 2;
+    km_t x[2], mask = km_mask(k), shift = (k - 1) * 2;
     for (i = l = 0, x[0] = x[1] = 0; i < len; ++i) {
         int c = seq_nt4_table[(uint8_t)seq[i]];
         if (c < 4) { // not an "N" base
             x[0] = (x[0] << 2 | c) & mask;                  // forward strand
-            x[1] = x[1] >> 2 | (uint64_t)(3 - c) << shift;  // reverse strand
+            x[1] = x[1] >> 2 | (km_t)(3 - c) << shift;  // reverse strand
             if (++l >= k) { // we find a k-mer
-                uint64_t y = x[0] < x[1]? x[0] : x[1];
-                c4x_insert_buf(buf, p, hash64(y, mask));
+                km_t y = x[0] < x[1]? x[0] : x[1];
+                c4x_insert_buf(buf, p, km_hash(y, mask));
             }
         } else l = 0, x[0] = x[1] = 0; // if there is an "N", restart
     }
@@ -296,17 +398,39 @@ typedef struct { // data structure for each step in kt_pipeline()
     buf_c4_t *buf;
 } stepdat_t;
 
+// Bloom filter probe hash. km_hash() is a bijection on 2k bits, so for small k
+// the partition-stripped key has too few bits to address the filter; remix it
+// to 64 bits (splitmix64 finalizer, also a bijection).
+static inline uint64_t bloom_mix64(uint64_t x)
+{
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
 static void worker_for(void *data, long i, int tid) // callback for kt_for()
 {
     stepdat_t *s = (stepdat_t*)data;
     buf_c4_t *b = &s->buf[i];
-    kc_c4_t *h = s->p->h->h[i];
+    kc_c4x_t *hx = s->p->h;
+    kc_c4_t *h = hx->h[i];
+    bbf_t *bf = hx->bf ? hx->bf[i] : NULL;
 
-    int j, p = s->p->h->p;
+    int j, p = hx->p;
     for (j = 0; j < b->n; ++j) {
         khint_t k;
         int absent;
-        k = kc_c4_put(h, b->a[j]>>p<<KC_BITS, &absent);
+        km_t key = b->a[j]>>p<<KC_BITS;
+        if (hx->recount) { // pass 2 of --bloom: never add new k-mers
+            k = kc_c4_get(h, key);
+            if (k == kh_end(h)) continue;
+        } else {
+            // With a filter, the first sighting of a k-mer only sets its bits;
+            // it enters the table from the second sighting (or a false positive).
+            if (bf && bbf_insert(bf, bloom_mix64(km_fold64(b->a[j]>>p))) < bf->n_hashes) continue;
+            k = kc_c4_put(h, key, &absent);
+        }
         if ((kh_key(h, k)&KC_MAX) < KC_MAX) ++kh_key(h, k);
     }
 }
@@ -397,12 +521,159 @@ static kc_c4x_t *count_file2(const char *fn, kc_c4x_t *hh, int k, int p, int blo
     return pl.h;
 }
 
-int kmer_cov(uint64_t kmer, uint64_t mask, kc_c4x_t *h){
+// ---------------------------------------------------------------------------
+// Optional Bloom filter pre-pass for NGS k-mer counting (--bloom), after
+// yak count -b (https://github.com/lh3/yak).
+//
+// Most distinct k-mers in a read set are sequencing errors seen exactly once,
+// and they dominate the hash table's memory. Pass 1 streams the reads through
+// per-partition blocked Bloom filters and adds a k-mer to the table only from
+// its second sighting. Pass 2 zeroes the counts and re-reads the input,
+// counting only k-mers already in the table; entries created by Bloom false
+// positives end at count 1 and are dropped. Every k-mer seen at least twice
+// keeps its exact count, and k-mers seen once read as coverage 0. The filter's
+// false-positive rate affects only memory, never the counts.
+// ---------------------------------------------------------------------------
+static void c4x_bloom_init(kc_c4x_t *h, int total_shift)
+{
+    int i, n = 1 << h->p;
+    CALLOC(h->bf, n);
+    for (i = 0; i < n; ++i) h->bf[i] = bbf_init(total_shift - h->p, BLOOM_N_HASH);
+}
+
+typedef struct {
+    kc_c4x_t *h;
+    uint64_t *n_set; // per partition
+} bloom_bits_aux_t;
+
+static void worker_bloom_bits(void *data, long i, int tid)
+{
+    bloom_bits_aux_t *a = (bloom_bits_aux_t*)data;
+    a->n_set[i] = bbf_count_set_bits(a->h->bf[i]);
+}
+
+// Reports the filter's fill and estimated false-positive rate, then frees it.
+static void c4x_bloom_finish(kc_c4x_t *h, int n_thread, int total_shift)
+{
+    int i, n = 1 << h->p;
+    bloom_bits_aux_t a;
+    uint64_t n_set = 0;
+    a.h = h;
+    CALLOC(a.n_set, n);
+    kt_for(n_thread, worker_bloom_bits, &a, n);
+    for (i = 0; i < n; ++i) {
+        n_set += a.n_set[i];
+        bbf_destroy(h->bf[i]);
+    }
+    free(a.n_set);
+    free(h->bf);
+    h->bf = NULL;
+    double fill = (double)n_set / (double)(1ULL << total_shift);
+    double fpr = pow(fill, BLOOM_N_HASH);
+    fprintf(stderr, "Bloom filter: 2^%d bits (%.1f MiB), %.1f%% bits set, "
+            "est. false-positive rate %.2f%%%s\n",
+            total_shift, (double)(1ULL << (total_shift - 3)) / (1 << 20), 100.0 * fill, 100.0 * fpr,
+            fpr > 0.05 ? " (consider a larger --bloom-bits to save more memory)" : "");
+}
+
+static void worker_reset_counts(void *data, long i, int tid)
+{
+    kc_c4_t *g = ((kc_c4x_t*)data)->h[i];
+    khint_t k;
+    for (k = 0; k < kh_end(g); ++k)
+        if (kh_exist(g, k)) kh_key(g, k) &= ~(km_t)KC_MAX;
+}
+
+static void worker_drop_singletons(void *data, long i, int tid)
+{
+    kc_c4x_t *hx = (kc_c4x_t*)data;
+    kc_c4_t *g = hx->h[i], *ng;
+    khint_t k, n_keep = 0;
+    for (k = 0; k < kh_end(g); ++k)
+        if (kh_exist(g, k) && (kh_key(g, k) & KC_MAX) >= 2) ++n_keep;
+    if (n_keep == kh_size(g)) return;
+    // Rebuild rather than delete in place: khashl's backward-shift deletion
+    // moves entries under a running iterator.
+    ng = kc_c4_init();
+    if (n_keep > 0) kc_c4_resize(ng, n_keep + n_keep / 3 + 1); // stay under the 0.75 load limit
+    for (k = 0; k < kh_end(g); ++k) {
+        int absent;
+        if (kh_exist(g, k) && (kh_key(g, k) & KC_MAX) >= 2)
+            kc_c4_put(ng, kh_key(g, k), &absent);
+    }
+    kc_c4_destroy(g);
+    hx->h[i] = ng;
+}
+
+static uint64_t c4x_size(const kc_c4x_t *h)
+{
+    uint64_t n = 0;
+    for (int i = 0; i < 1 << h->p; ++i) n += kh_size(h->h[i]);
+    return n;
+}
+
+// Bloom filter size (log2 bits) from the input size: ~2 bits per sequenced
+// base, which keeps the false-positive rate near 1% for typical Illumina data
+// (yak recommends 2^37 bits for ~90 Gb of human reads).
+static int bloom_auto_bits(char **fns, int n_fns)
+{
+    double bases = 0;
+    for (int i = 0; i < n_fns; i++) {
+        FILE *fp = fopen(fns[i], "rb");
+        if (!fp) continue;
+        unsigned char magic[2] = {0, 0};
+        size_t got = fread(magic, 1, 2, fp);
+        fseek(fp, 0, SEEK_END);
+        long size = ftell(fp);
+        fclose(fp);
+        if (size <= 0) continue;
+        int gz = got == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+        bases += (double)size * (gz ? 3.0 : 0.5); // FASTQ: ~half the bytes are bases; gzip ~4-6x
+    }
+    int s = BLOOM_BITS_MIN;
+    while (s < BLOOM_AUTO_MAX && (double)(1ULL << s) < 2.0 * bases) s++;
+    return s;
+}
+
+// Counts the k-mers of all NGS files into one table; with bloom_shift > 0
+// uses the two-pass Bloom filter scheme above.
+static kc_c4x_t *count_ngs_files(char **fns, int n_fns, int k, int p, int block_size,
+                                 int n_thread, int bloom_shift)
+{
+    kc_c4x_t *h = c4x_init(p);
+    int n_pass = bloom_shift > 0 ? 2 : 1;
+    if (bloom_shift > 0) c4x_bloom_init(h, bloom_shift);
+    for (int pass = 1; pass <= n_pass; pass++) {
+        if (pass == 2) {
+            c4x_bloom_finish(h, n_thread, bloom_shift);
+            fprintf(stderr, "Distinct k-mers after Bloom pass 1: %" PRIu64 "\n", c4x_size(h));
+            kt_for(n_thread, worker_reset_counts, h, 1 << p);
+            h->recount = 1;
+        }
+        for (int i = 0; i < n_fns; i++) {
+            fprintf(stderr, "Counting k-mers of NGS file %d%s ......\n", i + 1,
+                    n_pass == 1 ? "" : pass == 1 ? " (Bloom pass 1/2)" : " (Bloom pass 2/2)");
+            if (!count_file2(fns[i], h, k, p, block_size, n_thread)) {
+                fprintf(stderr, "Error: cannot read NGS file '%s'\n", fns[i]);
+                exit(1);
+            }
+        }
+    }
+    if (bloom_shift > 0) {
+        h->recount = 0;
+        kt_for(n_thread, worker_drop_singletons, h, 1 << p);
+        h->no_singletons = 1;
+        fprintf(stderr, "Distinct k-mers seen at least twice: %" PRIu64 "\n", c4x_size(h));
+    }
+    return h;
+}
+
+static int kmer_cov(km_t kmer, km_t mask, kc_c4x_t *h){
 
     int j, cov=0;
     khint_t x;
-    uint64_t a_key;
-    uint64_t hash_key = hash64(kmer, mask);
+    km_t a_key;
+    km_t hash_key = km_hash(kmer, mask);
     j = hash_key & ((1<<KC_BITS) - 1);
     if(kh_size(h->h[j]) < 1){return 0;}
 
@@ -423,10 +694,10 @@ int kmer_cov(uint64_t kmer, uint64_t mask, kc_c4x_t *h){
 }
 
 
-static inline void __attribute__((unused)) add_kmer(uint64_t y, uint64_t mask, kc_c4x_t *h)
+static inline void __attribute__((unused)) add_kmer(km_t y, km_t mask, kc_c4x_t *h)
 {
     int p = h->p;
-    uint64_t y_hash = hash64(y, mask);
+    km_t y_hash = km_hash(y, mask);
     int pre = y_hash & ((1<<p) - 1);
     khint_t k;
     int absent;
@@ -435,7 +706,7 @@ static inline void __attribute__((unused)) add_kmer(uint64_t y, uint64_t mask, k
 
 }
 
-int insert_kms(uint64_t *kms, uint64_t y, int km_num) // insert a k-mer $y to a %kms array, Lifu Song
+static int __attribute__((unused)) insert_kms(km_t *kms, km_t y, int km_num) // insert a k-mer $y to a %kms array, Lifu Song
 {
     int i;
     for(i=0; i< km_num; i++){
@@ -457,7 +728,7 @@ typedef struct {
     int avg_cov;
 } kms_stats_t;
 
-static kms_stats_t __attribute__((unused)) kms_stats(uint64_t *kms, int km_num, uint64_t mask, kc_c4x_t *h){
+static kms_stats_t __attribute__((unused)) kms_stats(km_t *kms, int km_num, km_t mask, kc_c4x_t *h){
     kms_stats_t s;
     s.max_cov = 0;
     s.min_cov = LOW_COV_INIT;
@@ -474,10 +745,10 @@ static kms_stats_t __attribute__((unused)) kms_stats(uint64_t *kms, int km_num, 
 }
 
 
-int seq_kmers(uint64_t *kms, int k, int len, const char *seq) // insert k-mers in $seq to $kms
+static int seq_kmers(km_t *kms, int k, int len, const char *seq) // insert k-mers in $seq to $kms
 {
     int i, l, km_num=0;
-    uint64_t x[2], mask = (1ULL<<k*2) - 1;
+    km_t x[2], mask = km_mask(k);
     for (i = l = 0, x[0] = x[1] = 0; i < len; ++i) {
         int c = seq_nt4_table[(uint8_t)seq[i]];
         if (c < 4) { // not an "N" base
@@ -492,8 +763,8 @@ int seq_kmers(uint64_t *kms, int k, int len, const char *seq) // insert k-mers i
 }
 
 typedef struct {
-    uint64_t kmer_s;
-    uint64_t kmer_t;
+    km_t kmer_s;
+    km_t kmer_t;
     int pos_s;
     int pos_t;
     char name[100];  // Change from pointer array to character array
@@ -510,7 +781,7 @@ typedef struct {
 
 typedef struct path_node {
     struct path_node* pre_node;
-    uint64_t kmer;
+    km_t kmer;
     unsigned int cov;
     int pos;
 } path_node;
@@ -527,7 +798,7 @@ typedef struct { // data structure for file evaluation
     int var_capacity;
     int max_assem_cov; // Added max assembly coverage
 
-    uint64_t *kms;
+    km_t *kms;
     int kms_count;
     int k;
     int p;
@@ -710,8 +981,8 @@ static void defer_varcall(evaluation_t *eva, const char *chrom, int pos, const c
 }
 
 // Forward declarations to avoid implicit declaration warnings for functions used before definition
-int extent_var_loc(evaluation_t *eva, uint64_t *kms, var_location *var_loc, int assem_min_cov, int dis);
-int best_term_node(evaluation_t *eva, int pos_s, int pos_t, int good_term_node_num,
+static int extent_var_loc(evaluation_t *eva, km_t *kms, var_location *var_loc, int assem_min_cov, int dis);
+static int best_term_node(evaluation_t *eva, int pos_s, int pos_t, int good_term_node_num,
                    int anchor_min_cov, int *suspect_out);
 static int median_int(int *v, int n);
 
@@ -748,10 +1019,11 @@ static void worker_hist(void *data, long i, int tid) // callback for kt_for()
 
 // Main coverage peak of a k-mer histogram: the most frequent coverage after
 // the first trough that follows the error k-mers at coverage 1-2. Returns 0
-// when no trough is found (e.g. tiny inputs).
-static int histogram_depth_peak(const uint64_t *cnt, int n)
+// when no trough is found (e.g. tiny inputs). $first is the lowest coverage
+// the histogram can hold: 2 when --bloom dropped the singletons.
+static int histogram_depth_peak(const uint64_t *cnt, int n, int first)
 {
-    int c = 1;
+    int c = first;
     while (c + 1 < n && cnt[c + 1] <= cnt[c]) c++;   // walk down the error slope
     if (c + 1 >= n || c < 2) return 0;
     int peak = c;
@@ -812,7 +1084,7 @@ static int print_hist(const kc_c4x_t *h, int n_thread, const char *output_base)
 	FILE *fp = fopen(histo_fn, "w");
 	if (!fp) {
 		fprintf(stderr, "Error: Could not open histogram file %s\n", histo_fn);
-		int depth = histogram_depth_peak(cnt, (int)hist_size);
+		int depth = histogram_depth_peak(cnt, (int)hist_size, h->no_singletons ? 2 : 1);
 		free(cnt);
 		return depth;
 	}
@@ -824,14 +1096,14 @@ static int print_hist(const kc_c4x_t *h, int n_thread, const char *output_base)
 	fclose(fp);
 	fprintf(stderr, "K-mer histogram written to %s\n", histo_fn);
 
-	int depth = histogram_depth_peak(cnt, (int)hist_size);
+	int depth = histogram_depth_peak(cnt, (int)hist_size, h->no_singletons ? 2 : 1);
 	free(cnt);
 	return depth;
 }
 
 
 // Add comparison function
-int compare_variations(const void *a, const void *b) {
+static int compare_variations(const void *a, const void *b) {
     const variation_t *va = (const variation_t *)a;
     const variation_t *vb = (const variation_t *)b;
     const char *ca = va->chrom ? va->chrom : "";
@@ -843,7 +1115,7 @@ int compare_variations(const void *a, const void *b) {
     return 0;
 }
 
-int path_node_num(path_node *term_node){
+static int path_node_num(path_node *term_node){
     path_node *p_node;
     int node_num=1;
     p_node = term_node;
@@ -856,7 +1128,7 @@ int path_node_num(path_node *term_node){
 }
 
 
-int nodes_path(path_node *term_node, unsigned char *path_seq, int k){
+static int __attribute__((unused)) nodes_path(path_node *term_node, unsigned char *path_seq, int k){
     path_node *p_node = term_node;
     int path_len = path_node_num(p_node);
 
@@ -876,9 +1148,9 @@ int nodes_path(path_node *term_node, unsigned char *path_seq, int k){
     return path_len;
 }
 
-uint64_t* nodes_to_kms(path_node *term_node, int k){
+static km_t* nodes_to_kms(path_node *term_node, int k){
     path_node *p_node = term_node;
-    uint64_t *kms;
+    km_t *kms;
 
     int path_len = path_node_num(p_node);
 
@@ -896,11 +1168,11 @@ uint64_t* nodes_to_kms(path_node *term_node, int k){
 }
 
 
-int nodes_path_cov( evaluation_t *eva, path_node *term_node){
+static int nodes_path_cov( evaluation_t *eva, path_node *term_node){
     kc_c4x_t *h = eva->h;
     path_node *p_node = term_node;
     int k = eva->k;
-    uint64_t mask = (1ULL<<k*2) - 1; //
+    km_t mask = km_mask(k); //
 
 
     int path_cov = kmer_cov(min_hash_key(p_node->kmer, k),mask,h);
@@ -917,12 +1189,12 @@ int nodes_path_cov( evaluation_t *eva, path_node *term_node){
 }
 
 
-float nodes_path_p_value( evaluation_t *eva, path_node *term_node){
+static float __attribute__((unused)) nodes_path_p_value( evaluation_t *eva, path_node *term_node){
     kc_c4x_t *h = eva->h;
     path_node *p_node = term_node;
     int k = eva->k;
     float error_rate = eva->error_rate;
-    uint64_t mask = (1ULL<<k*2) - 1; //
+    km_t mask = km_mask(k); //
     int path_len = path_node_num(p_node);
     int path_cov = kmer_cov(min_hash_key(p_node->kmer, k),mask,h);
     int passed_nodes = 0, p_node_cov = 0;
@@ -944,7 +1216,7 @@ float nodes_path_p_value( evaluation_t *eva, path_node *term_node){
 
 
 
-unsigned char* kms_to_seq(unsigned char *aseq, uint64_t *kms, int start, int term){
+static unsigned char* kms_to_seq(unsigned char *aseq, km_t *kms, int start, int term){
     int i=0, l = term-start+1;
     while(i<l){
         int n = kms[start + i] % 4;
@@ -956,7 +1228,7 @@ unsigned char* kms_to_seq(unsigned char *aseq, uint64_t *kms, int start, int ter
 }
 
 
-int slim_path(evaluation_t *eva, var_location *a_var, var_location *new_var, uint64_t *path_kms, int path_nodes_num){
+static int slim_path(evaluation_t *eva, var_location *a_var, var_location *new_var, km_t *path_kms, int path_nodes_num){
     new_var->pos_s = 0;
     new_var->pos_t = path_nodes_num - 1;
  
@@ -994,7 +1266,7 @@ int slim_path(evaluation_t *eva, var_location *a_var, var_location *new_var, uin
 // With defer != 0 the call is held back (see borrowed_path_acceptable) and
 // its k-mers are not marked as used, so back-fill can still assemble a
 // competing allele from the same reads.
-int output_path(evaluation_t *eva, int var_loc_p, int path_index, int defer){ 
+static int output_path(evaluation_t *eva, int var_loc_p, int path_index, int defer){ 
     // fprintf(stdout, "\n\n\n##### output_path() \n");
     int k = eva->k;
     //Sliming path
@@ -1005,7 +1277,7 @@ int output_path(evaluation_t *eva, int var_loc_p, int path_index, int defer){
     path_node *p_node = eva->good_term_nodes[path_index];
     int path_nodes_num = path_node_num(eva->good_term_nodes[path_index]);
     
-    uint64_t *path_kms = nodes_to_kms(p_node, k);
+    km_t *path_kms = nodes_to_kms(p_node, k);
 
     var_location seq_var;
     slim_path(eva, &ref_var, &seq_var, path_kms, path_nodes_num);
@@ -1083,7 +1355,7 @@ int output_path(evaluation_t *eva, int var_loc_p, int path_index, int defer){
 }
 
 // Greedy path search function
-int var_path_search_ref(evaluation_t *eva, int var_loc_p, int max_path_len, int assem_min_cov){ 
+static int var_path_search_ref(evaluation_t *eva, int var_loc_p, int max_path_len, int assem_min_cov){ 
     debug_print("##### var_path_search_ref() \n");
     
     // Validate input parameters
@@ -1095,12 +1367,12 @@ int var_path_search_ref(evaluation_t *eva, int var_loc_p, int max_path_len, int 
     kc_c4x_t *h = eva->h;
     int k = eva->k;
     int max_assem_cov = eva->max_assem_cov; // Get max coverage from eva struct
-    uint64_t mask = (1ULL<<k*2) - 1;
+    km_t mask = km_mask(k);
     
     // Safely access var_locs
     var_location a_var = eva->var_locs[var_loc_p];
-    uint64_t kmer_s = a_var.kmer_s;
-    uint64_t kmer_t = a_var.kmer_t;
+    km_t kmer_s = a_var.kmer_s;
+    km_t kmer_t = a_var.kmer_t;
     int start_pos = a_var.pos_s;
     int term_pos = a_var.pos_t;
     
@@ -1146,7 +1418,7 @@ int var_path_search_ref(evaluation_t *eva, int var_loc_p, int max_path_len, int 
         int n_p = 0;
         while(n_p < fresh_terms && new_fresh_terms <=Max_Path_Num ){
             p_node = pre_term_nodes[n_p]; //Obtain term node one by one
-            uint64_t kp = (*p_node).kmer<<2;
+            km_t kp = (*p_node).kmer<<2;
 
             next_nodes[0].kmer = kp & mask;
             next_nodes[1].kmer = (kp + 1) & mask;
@@ -1205,7 +1477,7 @@ done:
 static int local_single_copy_depth(evaluation_t *eva, int pos_s, int pos_t)
 {
     int k = eva->k;
-    uint64_t mask = (1ULL << (k * 2)) - 1;
+    km_t mask = km_mask(k);
     int lo = pos_s - LOCAL_DEPTH_WINDOW, hi = pos_t + LOCAL_DEPTH_WINDOW;
     if (lo < 0) lo = 0;
     if (hi > eva->kms_count - 1) hi = eva->kms_count - 1;
@@ -1213,7 +1485,7 @@ static int local_single_copy_depth(evaluation_t *eva, int pos_s, int pos_t)
     MALLOC(covs, hi - lo + 1 > 0 ? hi - lo + 1 : 1);
     for (int i = lo; i <= hi; i++) {
         if (i >= pos_s && i <= pos_t) continue;
-        uint64_t can = min_hash_key(eva->kms[i], k);
+        km_t can = min_hash_key(eva->kms[i], k);
         if (kmer_cov(can, mask, eva->hr) != 1) continue;
         int c = kmer_cov(can, mask, eva->h);
         if (c > 0) covs[n++] = c;
@@ -1224,10 +1496,10 @@ static int local_single_copy_depth(evaluation_t *eva, int pos_s, int pos_t)
 }
 
 // Assembly-based variation analysis of sepecific location. The greedy path searching is performed by var_path_search_ref() function.
-int var_analysis_ref(evaluation_t *eva, int var_loc_p, int max_path_len, int min_cov, int assem_min_cov){ 
+static int var_analysis_ref(evaluation_t *eva, int var_loc_p, int max_path_len, int min_cov, int assem_min_cov){ 
     debug_print("##### var_analysis_ref() \n");
     // debuging scripts
-    // uint64_t mask = (1ULL<<eva->k*2) - 1;
+    // km_t mask = (1ULL<<eva->k*2) - 1;
     
     // Check for NULL pointers or invalid indices
     if (!eva || !eva->var_locs || !eva->kms || var_loc_p < 0) {
@@ -1382,13 +1654,13 @@ static int local_single_copy_depth(evaluation_t *eva, int pos_s, int pos_t);
 
 // *depth is the local single-copy depth for region [pos_s, pos_t]; it is
 // computed on first use (pass a value < 0 to request that).
-static int borrowed_path_acceptable(evaluation_t *eva, const uint64_t *path_kms, int from, int to,
-                                    const uint64_t *ref_kms, int ref_from, int ref_to,
+static int borrowed_path_acceptable(evaluation_t *eva, const km_t *path_kms, int from, int to,
+                                    const km_t *ref_kms, int ref_from, int ref_to,
                                     int pos_s, int pos_t, int *depth_cache, int anchor_min_cov)
 {
     if (to <= from) return 1;
     int k = eva->k;
-    uint64_t mask = (1ULL << (k * 2)) - 1;
+    km_t mask = km_mask(k);
     for (int j = from; j < to; j++) {
         if (kmer_cov(min_hash_key(path_kms[j], k), mask, eva->hr) == 0) return 1;  // novel k-mer
     }
@@ -1399,7 +1671,7 @@ static int borrowed_path_acceptable(evaluation_t *eva, const uint64_t *path_kms,
     MALLOC(ratio_x100, n);
     MALLOC(copies, n);
     for (int j = from; j < to; j++) {
-        uint64_t can = min_hash_key(path_kms[j], k);
+        km_t can = min_hash_key(path_kms[j], k);
         int c = kmer_cov(can, mask, eva->hr);
         int cov = kmer_cov(can, mask, eva->h);
         copies[m] = c;
@@ -1426,13 +1698,13 @@ static int borrowed_path_acceptable(evaluation_t *eva, const uint64_t *path_kms,
     return 1;
 }
 
-int best_term_node(evaluation_t *eva, int pos_s, int pos_t, int good_term_node_num,
+static int best_term_node(evaluation_t *eva, int pos_s, int pos_t, int good_term_node_num,
                    int anchor_min_cov, int *suspect_out){
     debug_print("\n ###best_term_node() \n");
     int k = eva->k;
     int ref_n = pos_t - pos_s + 1;
-    const uint64_t *ref_kms = eva->kms + pos_s;
-    uint64_t mask = (1ULL << (k * 2)) - 1;
+    const km_t *ref_kms = eva->kms + pos_s;
+    km_t mask = km_mask(k);
     int depth = -1;  // local single-copy depth, computed only if needed
     // Best accepted path [0] and best suspect path [1], ranked identically.
     int best_path[2] = { -1, -1 }, best_borrowed[2] = { INT_MAX, INT_MAX };
@@ -1441,7 +1713,7 @@ int best_term_node(evaluation_t *eva, int pos_s, int pos_t, int good_term_node_n
 
     for (int i = 0; i < good_term_node_num; i++) {
         int path_n = path_node_num(eva->good_term_nodes[i]);
-        uint64_t *path_kms = nodes_to_kms(eva->good_term_nodes[i], k);
+        km_t *path_kms = nodes_to_kms(eva->good_term_nodes[i], k);
         int pre = 0;
         while (pre < path_n && pre < ref_n && path_kms[pre] == ref_kms[pre]) pre++;
         int suf = 0;
@@ -1476,7 +1748,7 @@ int best_term_node(evaluation_t *eva, int pos_s, int pos_t, int good_term_node_n
     return best_path[0] >= 0 ? best_path[0] : best_path[1];
 }
 
-int extent_var_loc(evaluation_t *eva, uint64_t *kms, var_location *var_loc, int assem_min_cov, int dis){ 
+static int extent_var_loc(evaluation_t *eva, km_t *kms, var_location *var_loc, int assem_min_cov, int dis){ 
     // Validate input parameters
     if (!eva || !kms || !var_loc) {
         fprintf(stderr, "Error: Invalid parameters\n");
@@ -1488,7 +1760,7 @@ int extent_var_loc(evaluation_t *eva, uint64_t *kms, var_location *var_loc, int 
     }
     
     int k = eva->k;
-    uint64_t mask = (1ULL<<k*2) - 1;
+    km_t mask = km_mask(k);
     
     // Validate positions before extending
     if (var_loc->pos_s < 0 || var_loc->pos_t < 0) {
@@ -1550,11 +1822,11 @@ int extent_var_loc(evaluation_t *eva, uint64_t *kms, var_location *var_loc, int 
 } 
 
 
-int optimize_var_loc(evaluation_t *eva, uint64_t *kms, var_location *var_loc, int assem_min_cov){ 
+static int __attribute__((unused)) optimize_var_loc(evaluation_t *eva, km_t *kms, var_location *var_loc, int assem_min_cov){ 
     //fprintf(stdout, "#############optimize_var_loc() function \n");
     int k = eva->k;
     //int p = eva->p;
-    uint64_t mask = (1ULL<<k*2) - 1;
+    km_t mask = km_mask(k);
     int cov_s = kmer_cov(min_hash_key(kms[var_loc->pos_s],k), mask, eva->h);
     int cov_t = kmer_cov(min_hash_key(kms[var_loc->pos_t],k), mask, eva->h);
     int rep_km_num = kmer_cov(min_hash_key(kms[var_loc->pos_s],k), mask, eva->hr); 
@@ -1583,8 +1855,8 @@ int optimize_var_loc(evaluation_t *eva, uint64_t *kms, var_location *var_loc, in
 } 
 
 static int append_var_location(evaluation_t *eva, var_location *var_locs, int *var_loc_num,
-                               int var_loc_capacity, uint64_t *kms, int pos_s, int pos_t,
-                               int term_cov, uint64_t mask, const char *seq_name)
+                               int var_loc_capacity, km_t *kms, int pos_s, int pos_t,
+                               int term_cov, km_t mask, const char *seq_name)
 {
     int k = eva->k;
 
@@ -1627,7 +1899,7 @@ static evaluation_t *analysis_ref_seq(evaluation_t *eva, const char *fn, int max
     pl.k = eva->k;
 
     fprintf(stderr, "Analyzing the locations with variations ...... \n"); 
-    uint64_t mask = (1ULL<<k*2) - 1;
+    km_t mask = km_mask(k);
     int ret;
     int i = 0;
     
@@ -1635,7 +1907,7 @@ static evaluation_t *analysis_ref_seq(evaluation_t *eva, const char *fn, int max
         i = i + 1;
         fprintf(stderr, "Processing sequence %d: %s (length: %d)\n", i, pl.ks->name.s, pl.ks->seq.l);
         
-        uint64_t *kms;  // all k-mers in array, all forward direction
+        km_t *kms;  // all k-mers in array, all forward direction
         var_location *var_locs;
         
         int l = pl.ks->seq.l, km_num = 0; 
@@ -1668,7 +1940,7 @@ static evaluation_t *analysis_ref_seq(evaluation_t *eva, const char *fn, int max
             long n_hist = 0;
             CALLOC(hist, KC_MAX + 1);
             for (int jj = 0; jj < km_num; jj += 7) {
-                uint64_t can = min_hash_key(kms[jj], k);
+                km_t can = min_hash_key(kms[jj], k);
                 if (kmer_cov(can, mask, eva->hr) != 1) continue;
                 int c = kmer_cov(can, mask, eva->h);
                 if (c <= 0) continue;
@@ -1809,7 +2081,7 @@ static int apply_variation_to_sequence(char **sequence, int *len,
 }
 
 // Complete the apply_variations function to include INS and DEL handling
-void apply_variations(evaluation_t *eva, const char *ref_file, const char *output_base) {
+static void apply_variations(evaluation_t *eva, const char *ref_file, const char *output_base) {
     if (eva == NULL || ref_file == NULL || output_base == NULL) return;
 
     gzFile fp = gzopen(ref_file, "r");
@@ -1909,7 +2181,7 @@ typedef struct {
     int k;
     // Every occurrence of every multi-copy canonical k-mer, sorted by k-mer.
     // occ_can[i] is the canonical k-mer, occ_pos[i] its packed position.
-    uint64_t *occ_can;
+    km_t *occ_can;
     uint64_t *occ_pos;
     size_t n_occ;
 } ref_pos_ctx_t;
@@ -1931,7 +2203,7 @@ static void ref_pos_ctx_free(ref_pos_ctx_t *ctx) {
     memset(ctx, 0, sizeof(*ctx));
 }
 
-typedef struct { uint64_t can, pos; } refpos_occ_t;
+typedef struct { km_t can; uint64_t pos; } refpos_occ_t;
 
 static int refpos_occ_cmp(const void *a, const void *b)
 {
@@ -1948,20 +2220,20 @@ static int refpos_occ_cmp(const void *a, const void *b)
 static int ref_pos_ctx_index_repeats(ref_pos_ctx_t *ctx)
 {
     int k = ctx->k;
-    uint64_t mask = (1ULL << (k * 2)) - 1;
+    km_t mask = km_mask(k);
     size_t n = 0, cap = 0;
     refpos_occ_t *occ = NULL;
     for (int cidx = 0; cidx < ctx->n_contigs; cidx++) {
         const unsigned char *s = ctx->contig_seqs[cidx];
         int l = (int)ctx->contig_lens[cidx];
-        uint64_t y = 0;
+        km_t y = 0;
         int len = 0;
         for (int i = 0; i < l; i++) {
             int c = seq_nt4_table[s[i]];
             if (c >= 4) { y = 0; len = 0; continue; }
-            y = ((y << 2) | (uint64_t)c) & mask;
+            y = ((y << 2) | (km_t)c) & mask;
             if (++len < k) continue;
-            uint64_t can = min_hash_key(y, k);
+            km_t can = min_hash_key(y, k);
             khint_t it = u64map_get(ctx->kpos, can);
             if (it == kh_end(ctx->kpos) || !(kh_val(ctx->kpos, it) & REFPOS_AMBIG_BIT)) continue;
             if (n == cap) {
@@ -1977,7 +2249,7 @@ static int ref_pos_ctx_index_repeats(ref_pos_ctx_t *ctx)
     }
     if (n == 0) { free(occ); return 0; }
     qsort(occ, n, sizeof(*occ), refpos_occ_cmp);
-    ctx->occ_can = malloc(n * sizeof(uint64_t));
+    ctx->occ_can = malloc(n * sizeof(km_t));
     ctx->occ_pos = malloc(n * sizeof(uint64_t));
     if (ctx->occ_can == NULL || ctx->occ_pos == NULL) { free(occ); return -1; }
     for (size_t i = 0; i < n; i++) {
@@ -2006,7 +2278,7 @@ static int ref_pos_ctx_build(const char *path, int k, ref_pos_ctx_t *ctx) {
 
     int cap = 0;
     int l;
-    uint64_t mask = (1ULL << (k * 2)) - 1;
+    km_t mask = km_mask(k);
     while ((l = kseq_read(seq)) >= 0) {
         if (l < k) continue;
         if (ctx->n_contigs >= cap) {
@@ -2038,15 +2310,15 @@ static int ref_pos_ctx_build(const char *path, int k, ref_pos_ctx_t *ctx) {
         ctx->contig_seqs[cidx] = s;
 
         // Slide a k-mer window across the contig and index canonical forms.
-        uint64_t y = 0;
+        km_t y = 0;
         int len = 0;
         for (int i = 0; i < l; i++) {
             int c = seq_nt4_table[s[i]];
             if (c >= 4) { y = 0; len = 0; continue; }
-            y = ((y << 2) | (uint64_t)c) & mask;
+            y = ((y << 2) | (km_t)c) & mask;
             if (++len >= k) {
                 uint32_t pos = (uint32_t)(i - k + 2); // 1-based leftmost base
-                uint64_t can = min_hash_key(y, k);
+                km_t can = min_hash_key(y, k);
                 int strand = (y == can) ? 0 : 1;
                 u64map_refpos_upsert(ctx->kpos, can, refpos_encode(cidx, pos, strand));
             }
@@ -2064,7 +2336,7 @@ static int ref_pos_ctx_build(const char *path, int k, ref_pos_ctx_t *ctx) {
 // Return every reference occurrence of canonical k-mer `can`.
 // Up to max_out packed positions are written to out. Returns the total
 // number of occurrences (0 when absent).
-static int refpos_occurrences(ref_pos_ctx_t *ctx, uint64_t can, uint64_t *out, int max_out)
+static int refpos_occurrences(ref_pos_ctx_t *ctx, km_t can, uint64_t *out, int max_out)
 {
     if (ctx == NULL || ctx->kpos == NULL) return 0;
     khint_t it = u64map_get(ctx->kpos, can);
@@ -2299,8 +2571,8 @@ static int write_backfill_locus(evaluation_t *eva, ref_pos_ctx_t *ctx,
 //                                        left_path[lpl-1] and right_path[rpl-1].
 //   assembled_seq  : NUL-terminated ACGT string, length == seq_len == k+lpl+rpl.
 static int __attribute__((unused)) emit_backfill_vcf(evaluation_t *eva, ref_pos_ctx_t *ctx,
-                             uint64_t left_anchor_can, uint64_t left_walk_fwd,
-                             uint64_t right_anchor_can, uint64_t right_walk_fwd,
+                             km_t left_anchor_can, km_t left_walk_fwd,
+                             km_t right_anchor_can, km_t right_walk_fwd,
                              const unsigned char *assembled_seq, int seq_len,
                              int path_cov)
 {
@@ -2399,10 +2671,10 @@ typedef struct {
     // segment; the others are shifted outward by *_shift[j] bases so that a
     // read with a sequencing error in the adjacent k-mer can still anchor.
     int n_lf, n_rf;
-    uint64_t lf_can[TR_FLANK_KMERS], rf_can[TR_FLANK_KMERS];
+    km_t lf_can[TR_FLANK_KMERS], rf_can[TR_FLANK_KMERS];
     int lf_fwd_is_can[TR_FLANK_KMERS], rf_fwd_is_can[TR_FLANK_KMERS];
     int lf_shift[TR_FLANK_KMERS], rf_shift[TR_FLANK_KMERS];
-    char lf_seq[33], rf_seq[33]; // adjacent flank k-mers, reference strand
+    char lf_seq[MAX_KMER_SIZE + 1], rf_seq[MAX_KMER_SIZE + 1]; // adjacent flank k-mers, reference strand
     char **alleles;          // segments observed in spanning reads (ref strand)
     int n_alleles, cap_alleles;
 } tr_locus_t;
@@ -2410,7 +2682,7 @@ typedef struct {
 typedef struct {
     bf_locus_t *loci;        int n_loci, cap_loci;
     rep_event_t *events;     int n_events, cap_events;
-    uint64_t *ev_kmers;      // alt-allele k-mers (canonical) of all events
+    km_t *ev_kmers;      // alt-allele k-mers (canonical) of all events
     int *ev_kmer_event;      int n_ev_kmers, cap_ev_kmers;
     tr_locus_t *trs;         int n_trs, cap_trs;
 } repeat_ctx_t;
@@ -2447,15 +2719,15 @@ static int median_int(int *v, int n)
 // Canonical k-mers of s[0..len), in order; positions spanning a non-ACGT
 // base are skipped. Returns the number written (at most max_out).
 static int seq_canonical_kmers(const unsigned char *s, int len, int k,
-                               uint64_t *out, int max_out)
+                               km_t *out, int max_out)
 {
-    uint64_t x0 = 0, x1 = 0, mask = (1ULL << (k * 2)) - 1, shift = (uint64_t)(k - 1) * 2;
+    km_t x0 = 0, x1 = 0, mask = km_mask(k), shift = (km_t)(k - 1) * 2;
     int l = 0, n = 0;
     for (int i = 0; i < len && n < max_out; i++) {
         int c = seq_nt4_table[s[i]];
         if (c >= 4) { l = 0; x0 = x1 = 0; continue; }
-        x0 = (x0 << 2 | (uint64_t)c) & mask;
-        x1 = x1 >> 2 | (uint64_t)(3 - c) << shift;
+        x0 = (x0 << 2 | (km_t)c) & mask;
+        x1 = x1 >> 2 | (km_t)(3 - c) << shift;
         if (++l >= k) out[n++] = x0 < x1 ? x0 : x1;
     }
     return n;
@@ -2465,15 +2737,15 @@ static int seq_canonical_kmers(const unsigned char *s, int len, int k,
 // when the window holds a non-ACGT base. *fwd_is_can tells whether the
 // forward-strand k-mer is the canonical one.
 static int contig_kmer_at(const ref_pos_ctx_t *ctx, int cidx, int64_t pos, int k,
-                          uint64_t *can, int *fwd_is_can)
+                          km_t *can, int *fwd_is_can)
 {
     if (pos < 0 || pos + k > (int64_t)ctx->contig_lens[cidx]) return 0;
     const unsigned char *s = ctx->contig_seqs[cidx] + pos;
-    uint64_t y = 0;
+    km_t y = 0;
     for (int i = 0; i < k; i++) {
         int c = seq_nt4_table[s[i]];
         if (c >= 4) return 0;
-        y = (y << 2) | (uint64_t)c;
+        y = (y << 2) | (km_t)c;
     }
     *can = min_hash_key(y, k);
     if (fwd_is_can) *fwd_is_can = (*can == y);
@@ -2546,7 +2818,7 @@ static void repeat_register_event(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_
                                   const unsigned char *seq, int seq_len, int path_cov)
 {
     int k = eva->k;
-    uint64_t mask = (1ULL << (k * 2)) - 1;
+    km_t mask = km_mask(k);
     int ev = rc->n_events;
     if (rc->n_events == rc->cap_events) {
         rc->cap_events = rc->cap_events ? rc->cap_events * 2 : 16;
@@ -2567,7 +2839,7 @@ static void repeat_register_event(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_
     }
 
     int nk = seq_len - k + 1;
-    uint64_t *kms = NULL;
+    km_t *kms = NULL;
     int *covs = NULL;
     MALLOC(kms, nk > 0 ? nk : 1);
     MALLOC(covs, nk > 0 ? nk : 1);
@@ -2600,7 +2872,7 @@ static void repeat_register_event(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_
     if (n_ref > 0) {
         MALLOC(covs, n_ref);
         for (int i = 0; i < n_ref; i++) {
-            uint64_t can;
+            km_t can;
             if (!contig_kmer_at(ctx, l0->cidx, (int64_t)l0->L_pos + i, k, &can, NULL)) continue;
             covs[nc_ref++] = kmer_cov(can, mask, eva->h);
         }
@@ -2620,16 +2892,16 @@ static void repeat_register_event(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_
 }
 
 static int unique_kmer_at(ref_pos_ctx_t *ctx, int cidx, int64_t pos, int k,
-                          uint64_t *can, int *fwd_is_can);
+                          km_t *can, int *fwd_is_can);
 
 // Median NGS coverage of the interior k-mers of a walk that are absent from
 // the reference (the alt-allele k-mers).
 static int walk_alt_cov(evaluation_t *eva, const unsigned char *seq, int seq_len)
 {
     int k = eva->k, nk = seq_len - k + 1, n = 0;
-    uint64_t mask = (1ULL << (k * 2)) - 1;
+    km_t mask = km_mask(k);
     if (nk < 3) return 0;
-    uint64_t *kms = NULL;
+    km_t *kms = NULL;
     int *covs = NULL;
     MALLOC(kms, nk);
     MALLOC(covs, nk);
@@ -2650,14 +2922,14 @@ static int walk_alt_cov(evaluation_t *eva, const unsigned char *seq, int seq_len
 static int locus_ref_unique_support(evaluation_t *eva, ref_pos_ctx_t *ctx, const bf_locus_t *loc)
 {
     int k = eva->k;
-    uint64_t mask = (1ULL << (k * 2)) - 1;
+    km_t mask = km_mask(k);
     int64_t n_int = (int64_t)loc->R_pos - (int64_t)loc->L_pos - 1;
     if (n_int <= 0) return -1;
     if (n_int > REPEAT_MAX_ALLELE_KMERS) n_int = REPEAT_MAX_ALLELE_KMERS;
     int *covs = NULL, n = 0;
     MALLOC(covs, n_int);
     for (int64_t p = loc->L_pos; p < (int64_t)loc->L_pos + n_int; p++) {
-        uint64_t can;
+        km_t can;
         if (!unique_kmer_at(ctx, loc->cidx, p, k, &can, NULL)) continue;
         covs[n++] = kmer_cov(can, mask, eva->h);
     }
@@ -2667,10 +2939,10 @@ static int locus_ref_unique_support(evaluation_t *eva, ref_pos_ctx_t *ctx, const
 }
 
 // Walk-orientation 2-bit encoding of s[0..k).
-static uint64_t encode_kmer(const unsigned char *s, int k)
+static km_t encode_kmer(const unsigned char *s, int k)
 {
-    uint64_t y = 0;
-    for (int i = 0; i < k; i++) y = (y << 2) | (uint64_t)(seq_nt4_table[s[i]] & 3);
+    km_t y = 0;
+    for (int i = 0; i < k; i++) y = (y << 2) | (km_t)(seq_nt4_table[s[i]] & 3);
     return y;
 }
 
@@ -2690,13 +2962,13 @@ static uint64_t encode_kmer(const unsigned char *s, int k)
 // a repeat event for read-level resolution. Returns 1 if a PASS record was
 // written now.
 static int backfill_place_path(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx_t *rc,
-                               uint64_t left_anchor, uint64_t left_walk_fwd,
-                               uint64_t right_anchor, uint64_t right_walk_fwd,
+                               km_t left_anchor, km_t left_walk_fwd,
+                               km_t right_anchor, km_t right_walk_fwd,
                                const unsigned char *seq, int seq_len, int path_cov)
 {
     if (left_anchor == right_anchor) return 0;
     int k = eva->k;
-    uint64_t mask = (1ULL << (k * 2)) - 1;
+    km_t mask = km_mask(k);
     int min_cov = eva->backfill_min_cov > 0 ? eva->backfill_min_cov : 2;
     static const char ACGT[4] = { 'A', 'C', 'G', 'T' };
 
@@ -2705,17 +2977,17 @@ static int backfill_place_path(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx
     int n_lb = 1, n_rb = 1;
     lbase[0] = (char)seq[0];
     rbase[0] = (char)seq[seq_len - 1];
-    uint64_t ly = encode_kmer(seq, k), ry = encode_kmer(seq + seq_len - k, k);
+    km_t ly = encode_kmer(seq, k), ry = encode_kmer(seq + seq_len - k, k);
     for (int b = 0; b < 4; b++) {
         if (ACGT[b] != lbase[0]) {
-            uint64_t y = (ly & ~(3ULL << (2 * (k - 1)))) | ((uint64_t)b << (2 * (k - 1)));
-            uint64_t can = min_hash_key(y, k);
+            km_t y = (ly & ~((km_t)3 << (2 * (k - 1)))) | ((km_t)b << (2 * (k - 1)));
+            km_t can = min_hash_key(y, k);
             if (kmer_cov(can, mask, eva->hr) > 0 && kmer_cov(can, mask, eva->h) >= min_cov)
                 lbase[n_lb++] = ACGT[b];
         }
         if (ACGT[b] != rbase[0]) {
-            uint64_t y = (ry & ~3ULL) | (uint64_t)b;
-            uint64_t can = min_hash_key(y, k);
+            km_t y = (ry & ~(km_t)3) | (km_t)b;
+            km_t can = min_hash_key(y, k);
             if (kmer_cov(can, mask, eva->hr) > 0 && kmer_cov(can, mask, eva->h) >= min_cov)
                 rbase[n_rb++] = ACGT[b];
         }
@@ -2736,8 +3008,8 @@ static int backfill_place_path(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx
             vseq[seq_len] = '\0';
             vseq[0] = (unsigned char)lbase[li];
             vseq[seq_len - 1] = (unsigned char)rbase[ri];
-            uint64_t lw = encode_kmer(vseq, k), rw = encode_kmer(vseq + seq_len - k, k);
-            uint64_t lc = min_hash_key(lw, k), rcn = min_hash_key(rw, k);
+            km_t lw = encode_kmer(vseq, k), rw = encode_kmer(vseq + seq_len - k, k);
+            km_t lc = min_hash_key(lw, k), rcn = min_hash_key(rw, k);
             if (lc == rcn) continue;
             int nl = refpos_occurrences(ctx, lc, locc, REPEAT_MAX_COPIES);
             int nr = refpos_occurrences(ctx, rcn, rocc, REPEAT_MAX_COPIES);
@@ -2804,7 +3076,7 @@ static int backfill_place_path(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx
 // a stretch first, so an array is reported once with its primitive period.
 // ---------------------------------------------------------------------------
 static int unique_kmer_at(ref_pos_ctx_t *ctx, int cidx, int64_t pos, int k,
-                          uint64_t *can, int *fwd_is_can)
+                          km_t *can, int *fwd_is_can)
 {
     uint64_t occ;
     if (!contig_kmer_at(ctx, cidx, pos, k, can, fwd_is_can)) return 0;
@@ -2817,7 +3089,7 @@ static void tr_consider(ref_pos_ctx_t *ctx, repeat_ctx_t *rc, int k, int cidx,
     for (int j = start; j < start + alen; j++) if (claimed[j]) return;
     memset(claimed + start, 1, (size_t)alen);
 
-    uint64_t lcan = 0, rcan = 0;
+    km_t lcan = 0, rcan = 0;
     int lfwd = 0, rfwd = 0, lf = -1, rf = -1;
     for (int d = 0; d <= TR_FLANK_SEARCH; d++) {
         int ls = start - k - d;
@@ -2847,7 +3119,7 @@ static void tr_consider(ref_pos_ctx_t *ctx, repeat_ctx_t *rc, int k, int cidx,
     t->n_lf = t->n_rf = 0;
     for (int j = 0; j < TR_FLANK_KMERS; j++) {
         int sh = j * TR_FLANK_STEP;
-        uint64_t can;
+        km_t can;
         int fwd;
         if (j == 0) { can = lcan; fwd = lfwd; }
         else if (!unique_kmer_at(ctx, cidx, (int64_t)lf - sh, k, &can, &fwd)) continue;
@@ -2858,7 +3130,7 @@ static void tr_consider(ref_pos_ctx_t *ctx, repeat_ctx_t *rc, int k, int cidx,
     }
     for (int j = 0; j < TR_FLANK_KMERS; j++) {
         int sh = j * TR_FLANK_STEP;
-        uint64_t can;
+        km_t can;
         int fwd;
         if (j == 0) { can = rcan; fwd = rfwd; }
         else if (!unique_kmer_at(ctx, cidx, (int64_t)rf + sh, k, &can, &fwd)) continue;
@@ -2907,9 +3179,9 @@ typedef struct {
     uint64_t *bloom;
 } tag_index_t;
 
-static inline uint64_t tag_bloom_slot(uint64_t can)
+static inline uint64_t tag_bloom_slot(km_t can)
 {
-    return (can * 0x9E3779B97F4A7C15ULL) >> (64 - TAG_BLOOM_BITS);
+    return (km_fold64(can) * 0x9E3779B97F4A7C15ULL) >> (64 - TAG_BLOOM_BITS);
 }
 
 static void tag_index_init(tag_index_t *ti)
@@ -2927,7 +3199,7 @@ static void tag_index_free(tag_index_t *ti)
     memset(ti, 0, sizeof(*ti));
 }
 
-static void tag_index_add(tag_index_t *ti, uint64_t can, int kind, int id, int fwd_is_can)
+static void tag_index_add(tag_index_t *ti, km_t can, int kind, int id, int fwd_is_can)
 {
     int absent;
     khint_t it = u64map_put(ti->head, can, &absent);
@@ -2950,7 +3222,7 @@ static void tag_index_add(tag_index_t *ti, uint64_t can, int kind, int id, int f
     ti->bloom[slot >> 6] |= 1ULL << (slot & 63);
 }
 
-static inline int32_t tag_index_get(const tag_index_t *ti, uint64_t can)
+static inline int32_t tag_index_get(const tag_index_t *ti, km_t can)
 {
     uint64_t slot = tag_bloom_slot(can);
     if (!((ti->bloom[slot >> 6] >> (slot & 63)) & 1ULL)) return -1;
@@ -2974,7 +3246,7 @@ static void repeat_build_tags(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx_
         // L_pos .. R_pos-2 correspond to 1-based L_pos+1 .. R_pos-1).
         int n_ref = 0;
         for (int64_t p = loc->L_pos; p <= (int64_t)loc->R_pos - 2 && n_ref < REPEAT_MAX_ALLELE_KMERS; p++) {
-            uint64_t can;
+            km_t can;
             if (!contig_kmer_at(ctx, loc->cidx, p, k, &can, NULL)) continue;
             tag_index_add(ti, can, TAG_REF, loc->event, 0);
             n_ref++;
@@ -2986,7 +3258,7 @@ static void repeat_build_tags(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx_
         if (hi > clen - k) hi = clen - k;
         for (int64_t p = lo; p <= hi; p++) {
             if (p >= (int64_t)loc->L_pos - 1 && p <= (int64_t)loc->R_pos - 1) continue;
-            uint64_t can;
+            km_t can;
             if (!unique_kmer_at(ctx, loc->cidx, p, k, &can, NULL)) continue;
             tag_index_add(ti, can, TAG_MARKER, L, 0);
         }
@@ -3030,15 +3302,15 @@ static int frag_seen_add(frag_buf_t *fb, int32_t v)
 static void collect_read_hits(const tag_index_t *ti, int k, const char *seq, int len,
                               int mate, frag_buf_t *fb)
 {
-    uint64_t x0 = 0, x1 = 0, mask = (1ULL << (k * 2)) - 1, shift = (uint64_t)(k - 1) * 2;
+    km_t x0 = 0, x1 = 0, mask = km_mask(k), shift = (km_t)(k - 1) * 2;
     int l = 0;
     for (int i = 0; i < len; i++) {
         int c = seq_nt4_table[(uint8_t)seq[i]];
         if (c >= 4) { l = 0; x0 = x1 = 0; continue; }
-        x0 = (x0 << 2 | (uint64_t)c) & mask;
-        x1 = x1 >> 2 | (uint64_t)(3 - c) << shift;
+        x0 = (x0 << 2 | (km_t)c) & mask;
+        x1 = x1 >> 2 | (km_t)(3 - c) << shift;
         if (++l < k) continue;
-        uint64_t can = x0 < x1 ? x0 : x1;
+        km_t can = x0 < x1 ? x0 : x1;
         int32_t t = tag_index_get(ti, can);
         for (; t >= 0; t = ti->tags[t].next) {
             if (fb->n == fb->cap) {
@@ -3470,14 +3742,14 @@ static void repeat_resolution_run(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_
 // ===================================================================
 
 typedef struct {
-    uint64_t kmer;
+    km_t kmer;
     int parent;
     int depth;
     int terminal;
 } backfill_path_state_t;
 
 static void backfill_copy_path(backfill_path_state_t *states, int idx,
-                               uint64_t *path_out, int *path_len_out)
+                               km_t *path_out, int *path_len_out)
 {
     int n = states[idx].depth;
     *path_len_out = n;
@@ -3493,12 +3765,12 @@ static void backfill_copy_path(backfill_path_state_t *states, int idx,
 #define BF_SEEN_BITS 12
 static int32_t bf_seen_slots[1 << BF_SEEN_BITS];
 
-static inline uint32_t bf_seen_slot(uint64_t kmer)
+static inline uint32_t bf_seen_slot(km_t kmer)
 {
-    return (uint32_t)((kmer * 0x9E3779B97F4A7C15ULL) >> (64 - BF_SEEN_BITS));
+    return (uint32_t)((km_fold64(kmer) * 0x9E3779B97F4A7C15ULL) >> (64 - BF_SEEN_BITS));
 }
 
-static inline int bf_seen_find(const backfill_path_state_t *states, uint64_t kmer, uint32_t *slot)
+static inline int bf_seen_find(const backfill_path_state_t *states, km_t kmer, uint32_t *slot)
 {
     uint32_t i = bf_seen_slot(kmer), m = (1u << BF_SEEN_BITS) - 1;
     while (bf_seen_slots[i] != 0) {
@@ -3521,15 +3793,15 @@ static inline int bf_seen_find(const backfill_path_state_t *states, uint64_t kme
 // every visited k-mer when the search was exhaustive (its reachable set is a
 // subset of the one just searched), otherwise those within max_len/2 steps,
 // which had at least half of a full search budget explored for them.
-static int backfill_extend_ex(evaluation_t *eva, uint64_t start_fwd, int direction,
+static int backfill_extend_ex(evaluation_t *eva, km_t start_fwd, int direction,
                               int min_cov, int max_len,
-                              uint64_t *path_out, int *path_len_out,
-                              uint64_t *anchor_out,
-                              uint64_t *dead_out, int *n_dead_out, int max_dead)
+                              km_t *path_out, int *path_len_out,
+                              km_t *anchor_out,
+                              km_t *dead_out, int *n_dead_out, int max_dead)
 {
     int k = eva->k;
-    uint64_t mask = (1ULL << (k * 2)) - 1;
-    uint64_t shift = (uint64_t)(k - 1) * 2;
+    km_t mask = km_mask(k);
+    km_t shift = (km_t)(k - 1) * 2;
     backfill_path_state_t states[Max_Path_Num];
     uint32_t state_slot[Max_Path_Num];  // seen-set slot of each state, for cleanup
     int head = 0;
@@ -3537,7 +3809,7 @@ static int backfill_extend_ex(evaluation_t *eva, uint64_t start_fwd, int directi
     int saw_edge = 0;
     int truncated = 0;
     int fallback_idx = -1;
-    uint64_t fallback_anchor = 0;
+    km_t fallback_anchor = 0;
     int prefer_canonical_anchor = (start_fwd == min_hash_key(start_fwd, k));
     int result = 0;
     uint32_t slot;
@@ -3564,14 +3836,14 @@ static int backfill_extend_ex(evaluation_t *eva, uint64_t start_fwd, int directi
             continue;
         }
         for (int b = 0; b < 4; b++) {
-            uint64_t nxt;
+            km_t nxt;
             if (direction > 0) {
-                nxt = ((cur->kmer << 2) | (uint64_t)b) & mask;
+                nxt = ((cur->kmer << 2) | (km_t)b) & mask;
             } else {
-                nxt = (cur->kmer >> 2) | ((uint64_t)b << shift);
+                nxt = (cur->kmer >> 2) | ((km_t)b << shift);
             }
             if (nxt == cur->kmer) continue; // homopolymer self-loop guard
-            uint64_t can = min_hash_key(nxt, k);
+            km_t can = min_hash_key(nxt, k);
             int cov = kmer_cov(can, mask, eva->h);
             if (cov < min_cov) continue;
             saw_edge = 1;
@@ -3605,7 +3877,7 @@ static int backfill_extend_ex(evaluation_t *eva, uint64_t start_fwd, int directi
 
             int rcov = kmer_cov(can, mask, eva->hr);
             if (rcov > 0) {
-                uint64_t can_rc = comp_rev(can, k);
+                km_t can_rc = comp_rev(can, k);
                 int palindrome = (can == can_rc);
                 int preferred = palindrome || ((nxt == can) == prefer_canonical_anchor);
                 is_anchor = 1;
@@ -3643,10 +3915,10 @@ done:
     return result;
 }
 
-static int __attribute__((unused)) backfill_extend(evaluation_t *eva, uint64_t start_fwd,
+static int __attribute__((unused)) backfill_extend(evaluation_t *eva, km_t start_fwd,
                                                    int direction, int min_cov, int max_len,
-                                                   uint64_t *path_out, int *path_len_out,
-                                                   uint64_t *anchor_out)
+                                                   km_t *path_out, int *path_len_out,
+                                                   km_t *anchor_out)
 {
     return backfill_extend_ex(eva, start_fwd, direction, min_cov, max_len,
                               path_out, path_len_out, anchor_out, NULL, NULL, 0);
@@ -3662,7 +3934,7 @@ static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
 
     int k = eva->k;
     int p = eva->h->p;
-    uint64_t mask = (1ULL << (k * 2)) - 1;
+    km_t mask = km_mask(k);
     int min_cov = eva->backfill_min_cov > 0 ? eva->backfill_min_cov : 2;
     int max_ext = eva->backfill_max_ext > 0 ? eva->backfill_max_ext : 1000;
 
@@ -3707,7 +3979,7 @@ static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
         fprintf(contam_fp, "#KMER\tKMER_COV\tREASON\n");
     }
 
-    uint64_t *left_path = NULL, *right_path = NULL, *dead_kmers = NULL;
+    km_t *left_path = NULL, *right_path = NULL, *dead_kmers = NULL;
     MALLOC(left_path, max_ext + 2);
     MALLOC(right_path, max_ext + 2);
     MALLOC(dead_kmers, Max_Path_Num);
@@ -3724,13 +3996,13 @@ static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
         if (bucket == NULL) continue;
         for (khint_t it = 0; it != kh_end(bucket); it++) {
             if (!kh_exist(bucket, it)) continue;
-            uint64_t stored = kh_key(bucket, it);
+            km_t stored = kh_key(bucket, it);
             int cov = (int)(stored & KC_MAX);
             if (cov < min_cov) continue;
 
-            // Reconstruct canonical k-mer: stored = (hash64(can) >> p) << KC_BITS
-            uint64_t hash_val = ((stored >> KC_BITS) << p) | (uint64_t)bi;
-            uint64_t y_can = hash64i(hash_val, mask);
+            // Reconstruct canonical k-mer: stored = (km_hash(can) >> p) << KC_BITS
+            km_t hash_val = ((stored >> KC_BITS) << p) | (km_t)bi;
+            km_t y_can = km_hash_inv(hash_val, mask);
 
             // Skip k-mers that appear in the reference.
             if (kmer_cov(y_can, mask, eva->hr) > 0) continue;
@@ -3763,8 +4035,8 @@ static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
             // instead of one walk per k-mer.
             int anchored = 0;
             int lpl = 0, rpl = 0, n_dead = 0;
-            uint64_t left_anchor = 0, right_anchor = 0;
-            uint64_t used_y_fwd = y_can;
+            km_t left_anchor = 0, right_anchor = 0;
+            km_t used_y_fwd = y_can;
             int r_right_last = backfill_extend_ex(eva, y_can, +1, min_cov, max_ext,
                                                   right_path, &rpl, &right_anchor,
                                                   dead_kmers, &n_dead, Max_Path_Num);
@@ -3787,7 +4059,7 @@ static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
                 unsigned char *seq_buf = NULL;
                 CALLOC(seq_buf, seq_len + 1);
 
-                uint64_t leftmost = (lpl > 0) ? left_path[lpl - 1] : used_y_fwd;
+                km_t leftmost = (lpl > 0) ? left_path[lpl - 1] : used_y_fwd;
                 uint64_acgt(leftmost, seq_buf, k);
                 int sp = k;
                 for (int ii = lpl - 2; ii >= 0; ii--) {
@@ -3813,8 +4085,8 @@ static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
                 // multi-copy k-mers becomes a repeat event that is resolved
                 // after the walk loop from read-level linkage.
                 if (rp_ok && lpl > 0 && rpl > 0) {
-                    uint64_t left_walk_fwd  = left_path[lpl - 1];
-                    uint64_t right_walk_fwd = right_path[rpl - 1];
+                    km_t left_walk_fwd  = left_path[lpl - 1];
+                    km_t right_walk_fwd = right_path[rpl - 1];
                     int emitted = backfill_place_path(
                         eva, &rpctx, &rc,
                         left_anchor, left_walk_fwd,
@@ -3872,7 +4144,7 @@ static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path)
 }
 
 // Fix memory management in main iteration loop
-int main(int argc, char *argv[])
+int PGF_ENTRY(int argc, char *argv[])
 {
     int c, k = 31, p = KC_BITS, block_size = 10000000, n_thread = 3, min_cov = 3, assem_min_cov = 8, insert_size = 1000;
     float error_rate = 0.025f;
@@ -3884,6 +4156,8 @@ int main(int argc, char *argv[])
     int assem_min_cov_set = 0; // -a given explicitly; otherwise derived from depth
     int repeat_resolve = 1;   // read-level placement of repeat / tandem variants
     int repeat_window = 0;    // 0 => use insert_size
+    int bloom_enabled = 0;    // Bloom filter singleton pre-filter for NGS k-mers
+    int bloom_bits = 0;       // log2 filter bits; 0 => size from the input
     char *output_base = NULL;
 
     ketopt_t o = KETOPT_INIT;
@@ -3896,6 +4170,8 @@ int main(int argc, char *argv[])
         { "help", ko_no_argument, 132 },
         { "no-repeat-resolve", ko_no_argument, 133 },
         { "repeat-window", ko_required_argument, 134 },
+        { "bloom", ko_no_argument, 135 },
+        { "bloom-bits", ko_required_argument, 136 },
         { 0, 0, 0 }
     };
     
@@ -3935,6 +4211,18 @@ int main(int argc, char *argv[])
         else if (c == 134) {
             repeat_window = atoi(o.arg);
         }
+        else if (c == 135) {
+            bloom_enabled = 1;
+        }
+        else if (c == 136) {
+            bloom_enabled = 1;
+            bloom_bits = atoi(o.arg);
+            if (bloom_bits < BLOOM_BITS_MIN || bloom_bits > BLOOM_BITS_MAX) {
+                fprintf(stderr, "Error: --bloom-bits must be between %d and %d\n",
+                        BLOOM_BITS_MIN, BLOOM_BITS_MAX);
+                return 1;
+            }
+        }
         else if (c == 'o') output_base = o.arg;
     }
 
@@ -3948,6 +4236,14 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+#if defined(PGF_DISPATCH) && PGF_KMER_BITS == 64
+    if (k > MAX_KMER_SIZE && k <= PGF_MAX_K)   // needs 128-bit k-mers
+        return pgf_main_k128(argc, argv);
+#endif
+    if (k < 1 || k > PGF_MAX_K) {
+        fprintf(stderr, "Error: -k must be between 1 and %d\n", PGF_MAX_K);
+        return 1;
+    }
     fprintf(stderr, "k-mer size: %d\n", k);
     
     // Calculate the number of files
@@ -3967,17 +4263,16 @@ int main(int argc, char *argv[])
         }
     }
     
-    fprintf(stderr, "Counting k-mers of NGS file 1  ......\n");
-    
-    kc_c4x_t *h, *hr;
-    h = count_file(argv[o.ind + 1], k, p, block_size, n_thread);
-    
-    int c_f_n = 2;
-    while(c_f_n < f_num ) {
-        fprintf(stderr, "Counting k-mers of NGS file %d ......\n", c_f_n );
-        h = count_file2(argv[o.ind + c_f_n ], h, k, p, block_size, n_thread);  
-        c_f_n = c_f_n + 1;
+    if (bloom_enabled) {
+        if (bloom_bits == 0) bloom_bits = bloom_auto_bits(&argv[o.ind + 1], f_num - 1);
+        if (min_cov < 2 || (assem_min_cov_set && assem_min_cov < 2) || backfill_min_cov_override == 1)
+            fprintf(stderr, "Warning: with --bloom, k-mers seen once in the reads have coverage 0, "
+                    "so coverage thresholds below 2 act as 2\n");
     }
+
+    kc_c4x_t *h, *hr;
+    h = count_ngs_files(&argv[o.ind + 1], f_num - 1, k, p, block_size, n_thread,
+                        bloom_enabled ? bloom_bits : 0);
 
     int kmer_depth = print_hist(h, n_thread, output_base);
 
@@ -4180,7 +4475,7 @@ int main(int argc, char *argv[])
     return 0;
 }
 
-void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size, float error_rate, int max_assem_cov) { // Added max_assem_cov parameter
+static void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size, float error_rate, int max_assem_cov) { // Added max_assem_cov parameter
     fprintf(stderr, "\n");
     fprintf(stderr, "ProGenFixer: an ultra-fast and accurate tool for correcting prokaryotic genome sequences using a mapping-free algorithm\n");
     fprintf(stderr, "Version %s  Author: Lifu Song songlf@tib.cas.cn\n", PROGENFIXER_VERSION);
@@ -4189,7 +4484,7 @@ void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size,
     fprintf(stderr, "       [Supporting formats: fq, fa, fq.gz, fa.gz]\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "Options:\n");
-    fprintf(stderr, "  -k INT     k-mer size [%d]\n", k);
+    fprintf(stderr, "  -k INT     k-mer size, at most %d [%d]\n", PGF_MAX_K, k);
     fprintf(stderr, "  -c INT     minimal k-mer coverage for identifying variation regions [%d]\n", min_cov);
     fprintf(stderr, "  -a INT     minimal k-mer coverage for assemble-based variant calling\n");
     fprintf(stderr, "             [auto: 35%% of k-mer depth, within 3-%d; %d if depth unknown]\n",
@@ -4209,6 +4504,11 @@ void usage(int k, int n_thread, int min_cov, int assem_min_cov, int insert_size,
     fprintf(stderr, "                          genotype tandem arrays (skips the extra read pass)\n");
     fprintf(stderr, "  --repeat-window INT     bp around a repeat copy searched for copy-specific\n");
     fprintf(stderr, "                          k-mers [uses -l]\n");
+    fprintf(stderr, "  --bloom                 drop k-mers seen once in the reads with a Bloom filter\n");
+    fprintf(stderr, "                          before counting; less memory, one extra read pass\n");
+    fprintf(stderr, "  --bloom-bits INT        Bloom filter size 2^INT bits, %d-%d; implies --bloom\n",
+            BLOOM_BITS_MIN, BLOOM_BITS_MAX);
+    fprintf(stderr, "                          [~2 bits per input base]\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "Examples:\n");
     fprintf(stderr, "  ProGenFixer ref_genome.fa reads.fq -o results --fix\n");

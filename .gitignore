@@ -12,3 +12,4 @@ backfill_analysis_report.md
 examples/minimal/output/
 examples/minimal/container_output/
 *.sif
+*.o

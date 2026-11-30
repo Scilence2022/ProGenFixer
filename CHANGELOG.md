@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- Added `--bloom` (and `--bloom-bits INT`): an optional Bloom filter pre-pass
+  that keeps k-mers seen only once in the reads out of the NGS k-mer table.
+  Counting takes two passes over the reads (as in yak `count -b`), so every
+  k-mer seen at least twice keeps its exact count and outputs are unchanged
+  at the default thresholds. On a simulated 1 Mb genome at 60x with 1% read
+  errors the table shrank from 13.2 M to 1.6 M k-mers and the counting stage
+  from 736 MB to 401 MB peak memory. The filter (`bbf.h`) is adapted from
+  [yak](https://github.com/lh3/yak)'s cache-line blocked Bloom filter, with
+  one filter per hash-table partition so counting threads need no locks.
+- `-k` now accepts up to 63 (previously 31; larger values were not rejected
+  and silently produced wrong counts). ProGenFixer.c is compiled twice, with
+  64-bit k-mers (k <= 31) and 128-bit k-mers (32 <= k <= 63), and `main`
+  hands k > 31 to the 128-bit copy, so runs with k <= 31 give byte-identical
+  output and keep their speed and memory. The 128-bit table uses its own
+  invertible hash: `hash64()`'s shift pattern would leave the partition and
+  bucket bits blind to the first ~30 bases of a long k-mer. On the
+  simulated repeat benchmark (40x, paired-end) k = 41 and 63 recover 68/78
+  and 65/78 variants with no false PASS records (69/78 at k = 31).
+
 ## v1.2.1 - 2026-11-29
 
 - Back-fill sibling anchors: a placement through a sibling anchor is now
