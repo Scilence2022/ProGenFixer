@@ -266,7 +266,7 @@ The `INFO` column includes:
   (copies estimated to carry the allele from the alt/ref k-mer coverage ratio),
   `LINK_ALT` / `LINK_REF` (reads or read pairs linking each allele to k-mers
   unique to this copy) and `RESOLVE` (`LINKED`, `ELIMINATION`, `ALL_COPIES`,
-  or, for unapplied records, `AMBIGUOUS` / `MIXED`).
+  or, for unapplied records, `AMBIGUOUS` / `MIXED` / `COPY_SWITCH`).
 - For `SOURCE=TANDEM`: `PERIOD`, `SPAN_READS` and `SPAN_SUPPORT`.
 
 Records with a FILTER other than `PASS` are reported but never applied by
@@ -317,6 +317,18 @@ copy's sequence is rejected when the reference allele it replaces is still in
 the reads. For paralog pairs whose coverage matches one copy instead of two, the
 call is held back until back-fill has run and is dropped if back-fill places a
 competing allele within k bp (the path was a detour through the paralog).
+When the reference k-mers a path replaces occur at several loci, the region
+is shared by repeat copies and the walk cannot tell whose allele it
+assembled: the call is dropped if another path of the region carries a second
+new allele or if the allele is two edits at least k-1 bp apart (which a walk
+can join across two copies), and otherwise held back in the same way unless a
+replaced single-copy k-mer or the allele's coverage (all copies carry it)
+settles it. Insertions of at least k bp that copy sequence from elsewhere in
+the genome are held back too. A deletion path without a k-mer of its own (a
+jump between two repeat copies) is rejected when the deleted sequence is
+still in the reads. A repeat-resolution allele made of two such edits is
+never applied (`COPY_SWITCH`). These situations hardly arise at the default
+k = 31 but are common at k = 41-63.
 
 Short reads cannot place a variant that lies farther from every copy-specific
 base than the read (or fragment) length. Such variants are reported as

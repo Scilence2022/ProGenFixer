@@ -9,6 +9,8 @@
 #    hash-table order and may differ.
 # 3. k = 32, 41 and 63 run to completion on a simulated genome with no false
 #    PASS records and reasonable recall; -k 64 is rejected.
+# 4. Variants of two repeat copies that lie less than k bp apart do not lead
+#    to one copy's allele being written at the other copy (k = 41 and 51).
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -103,6 +105,52 @@ for k in 32 41 63; do
         echo "ok   k=$k: $tp/78 recovered, no false PASS records"
     else
         echo "FAIL k=$k: $tp/78 recovered, $fp false PASS records"
+        fail=1
+    fi
+done
+
+# --- 4. paralogous variants less than k bp apart ------------------------------
+# Two identical 1.5 kb repeat copies; in the sample copy A has a SNP and copy
+# B a 1-bp insertion 31 bp upstream of the homologous position. For k > 31
+# the reference k-mers spanning both sites have no reads at either copy, so
+# both copies open the same coverage-drop region with the same anchors and
+# paths, and v1.3.0 wrote copy A's SNP at copy B as well (as in the E. coli
+# repeat benchmark). The copy-ambiguous call must not be passed.
+python3 - "$repo_root/tests/repeat_benchmark" paralog <<'PY'
+import os, random, sys
+sys.path.insert(0, sys.argv[1])
+from simulate import rand_seq, write_fasta, simulate_reads
+out = sys.argv[2]
+rng = random.Random(1)
+os.makedirs(out, exist_ok=True)
+rep = rand_seq(rng, 1500)
+R = rand_seq(rng, 20000) + rep + rand_seq(rng, 20000) + rep + rand_seq(rng, 20000)
+sa = 20000 + 700                      # SNP in copy A
+ib = 20000 + 1500 + 20000 + 700 - 31  # insertion in copy B, 31 bp upstream
+snp = [x for x in "ACGT" if x != R[sa]][0]
+ins = [x for x in "ACGT" if x != R[ib + 1]][0]
+T = list(R)
+T[sa] = snp
+T[ib] = R[ib] + ins
+T = "".join(T)
+write_fasta(os.path.join(out, "ref.fa"), "chr", R)
+write_fasta(os.path.join(out, "truth.fa"), "chr", T)
+with open(os.path.join(out, "truth.tsv"), "w") as fh:
+    fh.write("#CHROM\tPOS\tREF\tALT\tCATEGORY\n")
+    fh.write(f"chr\t{sa + 1}\t{R[sa]}\t{snp}\trep1_snp\n")
+    fh.write(f"chr\t{ib + 1}\t{R[ib]}\t{R[ib] + ins}\trep1_indel\n")
+simulate_reads(rng, T, 30, 150, 400, 40, 0.002,
+               os.path.join(out, "reads_1.fq"), os.path.join(out, "reads_2.fq"))
+PY
+for k in 41 51; do
+    "$pgf" paralog/ref.fa paralog/reads_1.fq paralog/reads_2.fq -o "par$k" -k "$k" -n 1 \
+        >/dev/null 2>&1
+    python3 "$repo_root/tests/repeat_benchmark/evaluate.py" paralog "par$k.iter1.vcf" >"par$k.eval"
+    fp=$(awk '/false positives \(PASS\)/ {print $4}' "par$k.eval")
+    if [ "$fp" -eq 0 ]; then
+        echo "ok   k=$k: paralogous variants 31 bp apart give no false PASS record"
+    else
+        echo "FAIL k=$k: $fp false PASS records for paralogous variants 31 bp apart"
         fail=1
     fi
 done
