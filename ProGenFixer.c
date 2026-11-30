@@ -985,6 +985,9 @@ static int extent_var_loc(evaluation_t *eva, km_t *kms, var_location *var_loc, i
 static int best_term_node(evaluation_t *eva, int pos_s, int pos_t, int good_term_node_num,
                    int anchor_min_cov, int *suspect_out);
 static int median_int(int *v, int n);
+static int local_single_copy_depth(evaluation_t *eva, int pos_s, int pos_t);
+static int varcall_path_check(evaluation_t *eva, int pos_s, int pos_t, int path_index,
+                              int n_paths, int anchor_min_cov);
 
 // Back-fill: analyze NGS-unique k-mers that variant calling did not consume.
 static void backfill_unique_kmers(evaluation_t *eva, const char *ref_path);
@@ -1569,9 +1572,18 @@ static int var_analysis_ref(evaluation_t *eva, int var_loc_p, int max_path_len, 
                                                  good_term_node_num,
                                                  assem_min_cov > 0 ? assem_min_cov : min_cov,
                                                  &suspect);
+        if (best_termnode_index >= 0) {
+            int check = varcall_path_check(eva, eva->var_locs[var_loc_p].pos_s,
+                                           eva->var_locs[var_loc_p].pos_t, best_termnode_index,
+                                           good_term_node_num,
+                                           assem_min_cov > 0 ? assem_min_cov : min_cov);
+            if (check == 0) best_termnode_index = -1;
+            else if (check == 2) suspect = 1;
+        }
         if (best_termnode_index < 0) {
             // Every path reproduces another repeat copy while the reads still
-            // carry the reference allele; leave the region to back-fill.
+            // carry the reference allele, or the chosen path failed
+            // varcall_path_check(); leave the region to back-fill.
             good_term_node_num = 0;
         } else {
             output_path(eva, var_loc_p, best_termnode_index, suspect);
@@ -1746,6 +1758,182 @@ static int best_term_node(evaluation_t *eva, int pos_s, int pos_t, int good_term
     }
     if (suspect_out) *suspect_out = best_path[0] < 0 && best_path[1] >= 0;
     return best_path[0] >= 0 ? best_path[0] : best_path[1];
+}
+
+// True when REF/ALT (trimmed of their common prefix and suffix, so they
+// differ at both ends) consist of two edits separated by at least k-1
+// unchanged bases: the longest run of equal bases with REF and ALT aligned at
+// their starts or at their ends. Two repeat copies that share k-1 bases
+// between their own differences let a de Bruijn walk switch from one copy to
+// the other there, so such an allele can join the edit of one copy to the
+// edit of another, and no read needs to carry both.
+static int edits_copy_switch(const char *ref, int r_len, const char *alt, int a_len, int k)
+{
+    int n = r_len < a_len ? r_len : a_len;
+    for (int side = 0; side < 2; side++) {
+        int run = 0;
+        for (int i = 0; i < n; i++) {
+            char r = side == 0 ? ref[i] : ref[r_len - 1 - i];
+            char a = side == 0 ? alt[i] : alt[a_len - 1 - i];
+            run = r == a ? run + 1 : 0;
+            if (run >= k - 1) return 1;
+        }
+    }
+    return 0;
+}
+
+// Bases spelled by kms[from..to) (consecutive k-mers), into a malloc'ed string.
+static char *kmers_spell(const km_t *kms, int from, int to, int k, int *len)
+{
+    static const char ACGT[4] = { 'A', 'C', 'G', 'T' };
+    int n = to > from ? k + (to - from) - 1 : 0;
+    char *s = NULL;
+    MALLOC(s, n + 1);
+    for (int i = 0; i < n && i < k; i++) s[i] = ACGT[(int)((kms[from] >> (2 * (k - 1 - i))) & 3)];
+    for (int j = from + 1; j < to; j++) s[k + (j - from) - 1] = ACGT[(int)(kms[j] & 3)];
+    s[n] = '\0';
+    *len = n;
+    return s;
+}
+
+static int cmp_km(const void *a, const void *b)
+{
+    km_t x = *(const km_t *)a, y = *(const km_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+// True when another assembled path of the region carries a k-mer that is
+// absent from the reference and from the chosen path, i.e. a second allele.
+static int varcall_competing_allele(evaluation_t *eva, int chosen, int n_paths)
+{
+    int k = eva->k;
+    km_t mask = km_mask(k);
+    int cn = path_node_num(eva->good_term_nodes[chosen]);
+    km_t *ck = nodes_to_kms(eva->good_term_nodes[chosen], k);
+    int m = 0;
+    for (int j = 0; j < cn; j++) {
+        km_t can = min_hash_key(ck[j], k);
+        if (kmer_cov(can, mask, eva->hr) == 0) ck[m++] = can;
+    }
+    qsort(ck, m, sizeof(km_t), cmp_km);
+    int found = 0;
+    for (int i = 0; i < n_paths && !found; i++) {
+        if (i == chosen) continue;
+        int pn = path_node_num(eva->good_term_nodes[i]);
+        km_t *pk = nodes_to_kms(eva->good_term_nodes[i], k);
+        for (int j = 0; j < pn && !found; j++) {
+            km_t can = min_hash_key(pk[j], k);
+            if (kmer_cov(can, mask, eva->hr) == 0 &&
+                bsearch(&can, ck, m, sizeof(km_t), cmp_km) == NULL) found = 1;
+        }
+        free(pk);
+    }
+    free(ck);
+    return found;
+}
+
+// Checks on the path best_term_node() chose for region [pos_s, pos_t]. They
+// never change which path is chosen; they only drop the call (returns 0) or
+// hold it back like a suspect path (returns 2); 1 keeps it.
+//
+// The three situations are rare at k = 31 but common at longer k: reference
+// k-mers near repeat boundaries become single-copy and k-mer depth falls, so
+// coverage-drop regions open next to repeats while their anchors and the
+// assembled paths still run through repeat copies. (On variants simulated in
+// the repeats of the E. coli K-12 chromosome they caused all 14 false VARCALL
+// records at k = 41-63; the checks change no call at k = 31 there.)
+//
+//  1. Copy-ambiguous region: the reference k-mers the path replaces occur at
+//     two or more loci (median reference count >= 2). Every copy then holds
+//     the same region and candidate paths, so the walk cannot tell which copy
+//     an allele belongs to - e.g. two paralogous variants less than k bp
+//     apart make both copies drop together, and the allele of one copy would
+//     be written at both. The call is dropped if another path of the region
+//     carries a different novel allele (the region holds the alleles of
+//     several copies) or if the allele is two edits at least k-1 bp apart
+//     (edits_copy_switch(): the walk may have joined two copies). Otherwise
+//     it is held back, so back-fill and repeat resolution, which link alleles
+//     to copy-specific k-mers in the reads, can place it - unless a replaced
+//     k-mer is single-copy (its lost reads place the change here) or the
+//     allele's coverage shows that all copies carry it (median novel k-mer
+//     coverage >= BORROWED_MIN_RATIO x copies x single-copy depth).
+//  2. Repeat-jump deletion: the path has no k-mer of its own (it joins two
+//     copies of a direct or tandem repeat), so borrowed_path_acceptable()
+//     had nothing to test, and the deleted single-copy reference k-mers are
+//     still in the reads: a coverage dip, not a deletion. Dropped, as a fully
+//     borrowed path whose reference allele is supported is.
+//  3. Copied insertion: the path is at least k bp longer than the reference
+//     segment and part of it is borrowed from elsewhere in the reference,
+//     typically one more unit of a tandem repeat, walked from a multi-copy
+//     anchor that already contains the true allele. Held back like (1).
+static int varcall_path_check(evaluation_t *eva, int pos_s, int pos_t, int path_index,
+                              int n_paths, int anchor_min_cov)
+{
+    int k = eva->k;
+    km_t mask = km_mask(k);
+    int ref_n = pos_t - pos_s + 1;
+    const km_t *ref_kms = eva->kms + pos_s;
+    int path_n = path_node_num(eva->good_term_nodes[path_index]);
+    km_t *path_kms = nodes_to_kms(eva->good_term_nodes[path_index], k);
+    int pre = 0;
+    while (pre < path_n && pre < ref_n && path_kms[pre] == ref_kms[pre]) pre++;
+    int suf = 0;
+    while (suf < path_n - pre && suf < ref_n - pre &&
+           path_kms[path_n - 1 - suf] == ref_kms[ref_n - 1 - suf]) suf++;
+    int borrowed = 0, n_novel = 0;
+    int *novel_cov = NULL;
+    MALLOC(novel_cov, path_n > 0 ? path_n : 1);
+    for (int j = pre; j < path_n - suf; j++) {
+        km_t can = min_hash_key(path_kms[j], k);
+        if (kmer_cov(can, mask, eva->hr) > 0) borrowed++;
+        else novel_cov[n_novel++] = kmer_cov(can, mask, eva->h);
+    }
+
+    int verdict = 1, nr = ref_n - suf - pre;
+    if (nr > 0) {
+        int *copies = NULL, *covs = NULL, n1 = 0;
+        MALLOC(copies, nr);
+        MALLOC(covs, nr);
+        for (int j = 0; j < nr; j++) {
+            km_t can = min_hash_key(ref_kms[pre + j], k);
+            copies[j] = kmer_cov(can, mask, eva->hr);
+            if (copies[j] == 1) covs[n1++] = kmer_cov(can, mask, eva->h);
+        }
+        int med_copies = median_int(copies, nr);
+        if (med_copies >= 2) {                                       // (1)
+            // REF/ALT between the last shared and first shared k-mer
+            int rl = 0, al = 0;
+            char *rs = kmers_spell(ref_kms, pre > 0 ? pre - 1 : 0, ref_n - suf + (suf > 0), k, &rl);
+            char *as = kmers_spell(path_kms, pre > 0 ? pre - 1 : 0, path_n - suf + (suf > 0), k, &al);
+            int h = 0;
+            while (rl > 1 && al > 1 && rs[rl - 1] == as[al - 1]) { rl--; al--; }
+            while (rl - h > 1 && al - h > 1 && rs[h] == as[h]) h++;
+            int copy_switch = edits_copy_switch(rs + h, rl - h, as + h, al - h, k);
+            free(rs);
+            free(as);
+            if (copy_switch || varcall_competing_allele(eva, path_index, n_paths)) {
+                verdict = 0;
+            } else if (n1 == 0) {
+                int c = copies[0];
+                for (int j = 1; j < nr; j++) if (copies[j] < c) c = copies[j];
+                int depth = eva->contig_depth;
+                int all_copies = n_novel > 0 && depth > 0 &&
+                                 median_int(novel_cov, n_novel) >= BORROWED_MIN_RATIO * c * depth;
+                if (!all_copies) verdict = 2;
+            }
+        } else if (path_n - suf - pre <= 0 && med_copies == 1) {     // (2)
+            int depth = local_single_copy_depth(eva, pos_s, pos_t);
+            int support = median_int(covs, n1);
+            if (support >= 2 && (depth > 0 ? support >= 0.15 * depth : support >= anchor_min_cov))
+                verdict = 0;
+        }
+        free(copies);
+        free(covs);
+    }
+    if (verdict == 1 && path_n - ref_n >= k && borrowed > 0) verdict = 2; // (3)
+    free(path_kms);
+    free(novel_cov);
+    return verdict;
 }
 
 static int extent_var_loc(evaluation_t *eva, km_t *kms, var_location *var_loc, int assem_min_cov, int dis){ 
@@ -3533,6 +3721,17 @@ static long repeat_scan_reads(evaluation_t *eva, repeat_ctx_t *rc, const tag_ind
 // ---------------------------------------------------------------------------
 enum { LOC_NONE = 0, LOC_PASS = 1, LOC_FLAG = 2 };
 
+static int edits_copy_switch(const char *ref, int r_len, const char *alt, int a_len, int k);
+
+// True when the allele consists of two edits separated by at least k-1
+// unchanged bases; see edits_copy_switch(). Repeat resolution never passes
+// such an allele: its alt k-mers still link to the copy that has one of the
+// edits, so the copies are flagged.
+static int allele_copy_switch(const bf_locus_t *l, int k)
+{
+    return edits_copy_switch(l->ref, l->r_len, l->alt, l->a_len, k);
+}
+
 static void repeat_decide_events(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_ctx_t *rc,
                                  FILE *rep_fp)
 {
@@ -3561,6 +3760,7 @@ static void repeat_decide_events(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_c
         for (int i = 0; i < n; i++) {
             if (state[i] == 1) { action[i] = LOC_PASS; why[i] = "LINKED"; }
         }
+        int copy_switch = allele_copy_switch(&rc->loci[e->first_locus], eva->k);
         // Unlinked copies: the coverage-based copy count decides only when it
         // is trustworthy; otherwise the copies are flagged, never guessed.
         int need = m - C;
@@ -3572,6 +3772,9 @@ static void repeat_decide_events(evaluation_t *eva, ref_pos_ctx_t *ctx, repeat_c
             else if (sure && X == 0 && need > 0 && U == need) { action[i] = LOC_PASS; why[i] = "ELIMINATION"; }
             else if (sure && need <= 0)                       { why[i] = "UNLINKED"; }
             else                                              { action[i] = LOC_FLAG; why[i] = "AMBIGUOUS"; }
+        }
+        for (int i = 0; i < n && copy_switch; i++) {
+            if (action[i] == LOC_PASS) { action[i] = LOC_FLAG; why[i] = "COPY_SWITCH"; }
         }
         for (int i = 0; i < n; i++) {
             const bf_locus_t *loc = &rc->loci[e->first_locus + i];
@@ -4358,7 +4561,7 @@ int PGF_ENTRY(int argc, char *argv[])
         fprintf(vcf_fp, "##INFO=<ID=ALT_COPIES,Number=1,Type=Integer,Description=\"Estimated number of copies carrying the allele, from the alt/ref k-mer coverage ratio\">\n");
         fprintf(vcf_fp, "##INFO=<ID=LINK_ALT,Number=1,Type=Integer,Description=\"Reads or read pairs linking the alt allele to k-mers unique to this copy\">\n");
         fprintf(vcf_fp, "##INFO=<ID=LINK_REF,Number=1,Type=Integer,Description=\"Reads or read pairs linking the reference allele to k-mers unique to this copy\">\n");
-        fprintf(vcf_fp, "##INFO=<ID=RESOLVE,Number=1,Type=String,Description=\"How the copy was chosen: LINKED, ELIMINATION (remaining copies linked to the reference allele), ALL_COPIES; or why it was not: AMBIGUOUS (no copy-specific reads), MIXED (both alleles linked to this copy)\">\n");
+        fprintf(vcf_fp, "##INFO=<ID=RESOLVE,Number=1,Type=String,Description=\"How the copy was chosen: LINKED, ELIMINATION (remaining copies linked to the reference allele), ALL_COPIES; or why it was not: AMBIGUOUS (no copy-specific reads), MIXED (both alleles linked to this copy), COPY_SWITCH (two edits at least k-1 bp apart that the assembly may have joined across repeat copies)\">\n");
         fprintf(vcf_fp, "##INFO=<ID=PERIOD,Number=1,Type=Integer,Description=\"Unit length of the tandem array\">\n");
         fprintf(vcf_fp, "##INFO=<ID=SPAN_READS,Number=1,Type=Integer,Description=\"Reads spanning the tandem array between its unique flanks\">\n");
         fprintf(vcf_fp, "##INFO=<ID=SPAN_SUPPORT,Number=1,Type=Integer,Description=\"Spanning reads supporting the called allele\">\n");

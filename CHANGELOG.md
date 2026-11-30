@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+- Repeat safeguards for long k-mers. On variants simulated in the repeats of
+  the E. coli K-12 chromosome, k = 41–63 gave 17 false PASS records and 14
+  introduced errors in 12 runs (none at k = 31). They came from four
+  situations that need k > 31 to become common: reference k-mers near repeat
+  boundaries become single-copy and k-mer depth falls, so coverage-drop
+  regions open next to repeats while their anchors and paths still run
+  through repeat copies. Each is now caught after the path is chosen, so
+  path selection itself is unchanged:
+  - the reference k-mers a VARCALL path replaces occur at several loci, so
+    the same region and paths exist at every copy (e.g. paralogous variants
+    less than k bp apart): the call is dropped if another path of the region
+    carries a second new allele or the allele is two edits at least k-1 bp
+    apart (see below), and otherwise held back like a suspect detour path
+    unless a replaced single-copy k-mer or the allele's coverage (all copies
+    carry it) places it;
+  - a deletion path with no k-mer of its own (a jump between two repeat
+    copies across a coverage dip) is rejected when the deleted single-copy
+    sequence is still in the reads, the same test fully borrowed paths get;
+  - an insertion of at least k bp that partly copies sequence from elsewhere
+    in the genome (an extra tandem unit walked from a multi-copy anchor) is
+    held back;
+  - a repeat-resolution allele made of two edits at least k-1 bp apart, which
+    a walk can join across two copies that share k-1 bases, is flagged
+    (`RepeatAmbiguous`, `RESOLVE=COPY_SWITCH`) instead of passed.
+
+  E. coli repeat benchmark (40x and 20x, seeds 11/12): false PASS records at
+  k = 41/51/63 went from 4/7/6 to 0/0/0, introduced errors from 2/5/7 to
+  0/0/0, and recovered variants from 527/513/525 to 529/515/526. Simulated
+  200 kb genomes (21 datasets, 15–60x): at k = 63 false PASS records 2 -> 0,
+  introduced errors 2 -> 0, recovered 1347 -> 1346 (a variant carried by two
+  of three repeat copies is now flagged at one copy); k = 41 and 51 are
+  unchanged. Output at k = 31 is byte-identical on all 25 datasets apart from
+  the `RESOLVE` header description. `tests/test_large_k.sh` gains a
+  paralog-pair case (variants of two repeat copies 31 bp apart) that v1.3.0
+  failed at k = 41 and 51.
+
 ## v1.3.0 - 2026-11-30
 
 - Added `--bloom` (and `--bloom-bits INT`): an optional Bloom filter pre-pass
