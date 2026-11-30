@@ -87,13 +87,13 @@ Release maintainers should follow [docs/RELEASE.md](docs/RELEASE.md).
 Build a container image from the repository root:
 
 ```bash
-apptainer build progenfixer_v1.3.0.sif containers/Apptainer.def
+apptainer build progenfixer_v1.3.1.sif containers/Apptainer.def
 ```
 
 Run:
 
 ```bash
-apptainer run progenfixer_v1.3.0.sif --help
+apptainer run progenfixer_v1.3.1.sif --help
 ```
 
 See [containers/README.md](containers/README.md) for a containerized example
@@ -187,10 +187,12 @@ k = 41 and 65/78 at k = 63, with no false PASS records. With single-end reads
 at k ≥ 51, one call per run was a path through a diverged paralog copy, so
 prefer paired-end reads for long k. On simulated variants in the repeats of
 the *E. coli* K-12 chromosome (40x and 20x, paired-end), k = 41–63 corrected a
-few more variants close to copy-specific sequence but produced 17 false PASS
-records in 12 runs (none at k = 31), and with 75 bp reads k = 63 leaves too few
-k-mers per read. k = 31 is therefore the recommended default; use longer k
-only with long, deep reads and check the calls.
+few more variants close to copy-specific sequence; v1.3.0 produced 17 false
+PASS records in 12 runs there (none at k = 31), which the repeat safeguards
+added in v1.3.1 remove (0 false PASS records and no introduced errors). With
+75 bp reads k = 63 leaves too few k-mers per read. k = 31 remains the
+recommended default; use longer k only with long, deep reads and check the
+calls.
 
 ### Lower Memory With `--bloom`
 
@@ -247,7 +249,7 @@ ProGenFixer writes VCFv4.5-compatible files with these metadata fields:
 
 ```text
 ##fileformat=VCFv4.5
-##ProGenFixerVersion=v1.3.0
+##ProGenFixerVersion=v1.3.1
 ##INFO=<ID=KMER_COV,Number=1,Type=Integer,Description="K-mer coverage of the variant path">
 ##INFO=<ID=VARTYPE,Number=1,Type=String,Description="Variant type (INS, DEL, SUB)">
 ##INFO=<ID=SOURCE,Number=1,Type=String,Description="Origin of the variant call: VARCALL, BACKFILL, REPEAT or TANDEM">
