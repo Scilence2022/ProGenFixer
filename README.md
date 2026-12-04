@@ -87,13 +87,13 @@ Release maintainers should follow [docs/RELEASE.md](docs/RELEASE.md).
 Build a container image from the repository root:
 
 ```bash
-apptainer build progenfixer_v1.3.1.sif containers/Apptainer.def
+apptainer build progenfixer_v2.0.sif containers/Apptainer.def
 ```
 
 Run:
 
 ```bash
-apptainer run progenfixer_v1.3.1.sif --help
+apptainer run progenfixer_v2.0.sif --help
 ```
 
 See [containers/README.md](containers/README.md) for a containerized example
