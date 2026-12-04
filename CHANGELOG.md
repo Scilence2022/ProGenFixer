@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.0 - 2026-12-04
+
+- Major version release aligning with manuscript publication. All features and
+  improvements from v1.3.1 are included. No functional changes from v1.3.1.
+
 ## v1.3.1 - 2026-11-30
 
 - Repeat safeguards for long k-mers. On variants simulated in the repeats of
